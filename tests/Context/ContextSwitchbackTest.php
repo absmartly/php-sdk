@@ -3667,21 +3667,53 @@ class ContextSwitchbackTest extends TestCase {
 		$experiment = self::switchback(2);
 		$experiment->switchbackClusters = self::clusters(self::$UNIT_TYPE, self::$CLUSTER_PATH, 'device_id', 'geo/city');
 		$experiment->assignmentRules = self::ASSIGN_VARIANT_1;
+		// A different forced arm in each generation shows which snapshot every read used.
 		$refreshed = clone $experiment;
 		$refreshed->switchbackPeriodMs = 2 * self::$HOUR;
+		$refreshed->assignmentRules = '{"rules":[{"type":"assign","environments":[],"variant":0}]}';
 		$context = $this->createContext(self::dataOf($experiment), [self::$UNIT_TYPE => self::$UID, 'device_id' => 'd1']);
 		$this->dataProvider->next = self::dataOf($refreshed);
-		$geo = $this->serializerThatRefreshesThenReads($context, true);
+		$test = $this;
+		$geo = new class($context, $test) implements \JsonSerializable {
+			private Context $context;
+			private $test;
+			private bool $done = false;
+			public $nested = null;
+			public $slot = null;
+			public function __construct(Context $context, $test) { $this->context = $context; $this->test = $test; }
+			public function jsonSerialize(): array {
+				if (!$this->done) {
+					$this->done = true;
+					$this->context->refresh();
+					$this->nested = $this->context->getTreatment('exp_sb');
+					$this->slot = $this->test->switchbackSlot($this->context);
+				}
+				return ['city' => 'store-42'];
+			}
+		};
 		$this->setReadAttribute($context, 'geo', $geo);
 		$this->now = self::$ANCHOR + 10;
+		// The outer read finishes on its own snapshot (arm 1); the nested read used the new generation (arm 0).
 		self::assertSame(1, $context->getTreatment('exp_sb'));
-		self::assertSame(1, $geo->nested);
-		self::assertSame(1, $context->getTreatment('exp_sb'));
-		// One exposure for the new generation's nested slot and one for the outer read's own slot, each rule-assigned.
+		self::assertSame(0, $geo->nested);
+		self::assertNotNull($geo->slot);
+		// The outer read did not overwrite the new generation's slot, so the next read serves it.
+		self::assertSame($geo->slot, $this->switchbackSlot($context));
+		self::assertSame(0, $context->getTreatment('exp_sb'));
 		self::assertSame([
-			self::exposure(1, 'exp_sb', self::$UNIT_TYPE, 1, self::$ANCHOR + 10, false, true, false, false, false, false, true),
+			self::exposure(1, 'exp_sb', self::$UNIT_TYPE, 0, self::$ANCHOR + 10, false, true, false, false, false, false, true),
 			self::exposure(1, 'exp_sb', self::$UNIT_TYPE, 1, self::$ANCHOR + 10, false, true, false, false, false, false, true),
 		], $this->publishExposures($context));
+	}
+
+	/** The cached switchback slot of exp_sb for the current period, or null. */
+	public function switchbackSlot(Context $context): ?\ABSmartly\SDK\Assignment {
+		foreach (self::privateValue($context, 'assignmentCache') as $key => $assignment) {
+			if (strpos((string) $key, 'exp_sb' . "\x1f") === 0) {
+				return $assignment;
+			}
+		}
+		return null;
 	}
 
 	/** A two-source switchback whose cluster serializer runs $callback once, with $refreshed queued for refresh(). */
