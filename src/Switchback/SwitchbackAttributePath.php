@@ -93,6 +93,9 @@ final class SwitchbackAttributePath {
 			}
 			$rootValue = json_decode($json, false);
 		}
+		elseif (is_string($rootValue) && json_encode($rootValue) === false) {
+			return null;
+		}
 		return $this->resolveFrom($rootValue, 1);
 	}
 

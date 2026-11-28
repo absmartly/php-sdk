@@ -156,4 +156,12 @@ class SwitchbackAttributePathTest extends TestCase {
 			self::assertNull(SwitchbackAttributePath::tryParseInt($s), $s);
 		}
 	}
+
+	/** A root-only path rejects a string with no JSON encoding, as it rejects an unencodable nested value. */
+	public function testARootOnlyPathRejectsAnUnencodableString(): void {
+		$path = SwitchbackAttributePath::parseSupported('city');
+		self::assertNull($path->resolveAttribute("\xFF"));
+		self::assertSame('porto', $path->resolveAttribute('porto'));
+	}
+
 }

@@ -370,6 +370,11 @@ class Context {
 				$ruleKeys[$experiment->name] = $experimentVariables->data->assignmentRules . ':' . $environment;
 			}
 			if (($experimentVariables->data->randomizationType ?? null) === 'switchback') {
+				// The initial load exposes each experiment as it goes, so a callback for a later malformed one must read
+				// this one as a switchback. A refresh installs its sources only once all of the data is processed.
+				if ($initial) {
+					$this->installSwitchback($experiment->name, $experimentVariables->data, $this->switchbackSources[$experiment->name] ?? null);
+				}
 				continue;
 			}
 			$holdoutIds = null;
@@ -1042,6 +1047,8 @@ class Context {
 		}
 
 		$attrsSeq = $this->attrsSeq;
+		// Read with the experiment, before a cluster attribute's serializer can refresh in different rules.
+		$ruleKey = $this->ruleKey($data);
 		$assignment = new Assignment();
 		$assignment->name = $experimentName;
 		$assignment->eligible = true;
@@ -1069,7 +1076,7 @@ class Context {
 			$assignment->variant = $this->overrides[$experimentName];
 		}
 		else {
-			$this->resolveSwitchbackVariant($assignment, $experiment, $sources, $period);
+			$this->resolveSwitchbackVariant($assignment, $experiment, $sources, $period, $ruleKey);
 		}
 
 		if ($assignment->variant >= 0 && $assignment->variant < count($data->variants)) {
@@ -1100,11 +1107,11 @@ class Context {
 	 * (sticky on the serving unit's hash), custom assignment and the draw over the raw cluster key. No linked unit, an
 	 * ineligible cluster and a pre-start or unservable draw are silent controls that record nothing.
 	 */
-	private function resolveSwitchbackVariant(Assignment $assignment, ExperimentVariables $experiment, SwitchbackSources $sources, ?int $period): void {
+	private function resolveSwitchbackVariant(Assignment $assignment, ExperimentVariables $experiment, SwitchbackSources $sources, ?int $period, string $ruleKey): void {
 		$data = $experiment->data;
 		$slot = $assignment->switchback;
 		$serving = $slot->serving;
-		$assignment->ruleKey = $this->ruleKey($data);
+		$assignment->ruleKey = $ruleKey;
 		$assignment->iteration = $data->iteration;
 		$assignment->trafficSplit = $data->trafficSplit;
 		$assignment->fullOnVariant = $data->fullOnVariant;
@@ -1990,6 +1997,11 @@ class Context {
 	 * close() that leaves work queued returns with the context open, as a failed one does.
 	 */
 	private function flushSwitchbackEvents(bool $rethrow, bool $closing): void {
+		// A unit-data send is still in flight (its handler refreshed in the first switchback): leave its batch to that
+		// send, which removes only what it submitted, so nothing it is sending is submitted again.
+		if ($this->mainBatchPublishing && !$this->switchbackPublishing) {
+			return;
+		}
 		if ($this->switchbackPublishing) {
 			if ($this->inFlightExposures !== [] && !$this->mainBatchPublishing) {
 				$this->flushEvents($rethrow, true);
@@ -2401,12 +2413,13 @@ class Context {
 				// From a callback: the running publish completes the close once its work is drained.
 				$this->closeDeferred = true;
 			}
+			$wasFinalizing = $this->finalizing;
 			$this->finalizing = true;
 			try {
 				$this->flushSwitchbackEvents(true, true);
 			}
 			finally {
-				$this->finalizing = false;
+				$this->finalizing = $wasFinalizing;
 			}
 			return;
 		}

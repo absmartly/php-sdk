@@ -7,7 +7,6 @@ use ABSmartly\SDK\Context\ContextData;
 use ABSmartly\SDK\Exception\InvalidArgumentException;
 use ABSmartly\SDK\Switchback\SwitchbackAssigner;
 use ABSmartly\SDK\Utils;
-use ABSmartly\SDK\VariantAssigner;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -624,7 +623,7 @@ class ContextSwitchbackClusterTest extends TestCase {
 		$witnesses = [null, null];
 		for ($i = 0; $i < 1000 && ($witnesses[0] === null || $witnesses[1] === null); ++$i) {
 			$uid = 'traffic-' . $i;
-			$witnesses[(new VariantAssigner($uid))->assign([0.6, 0.4], 7, 11) === 0 ? 0 : 1] = $uid;
+			$witnesses[SwitchbackAssigner::assignUnit($uid, [0.6, 0.4], 7, 11) === 0 ? 0 : 1] = $uid;
 		}
 		self::assertNotNull($witnesses[0]);
 		self::assertNotNull($witnesses[1]);
@@ -821,7 +820,7 @@ class ContextSwitchbackClusterTest extends TestCase {
 			return [0, 0];
 		}
 		$period = intdiv($now - $startAt, $experiment->switchbackPeriodMs);
-		if ((new VariantAssigner($uid))->assign($experiment->trafficSplit, $experiment->trafficSeedHi, $experiment->trafficSeedLo) !== 1) {
+		if (SwitchbackAssigner::assignUnit($uid, $experiment->trafficSplit, $experiment->trafficSeedHi, $experiment->trafficSeedLo) !== 1) {
 			return [0, 0];
 		}
 		return [SwitchbackAssigner::assign($clusterKey, $period, ($experiment->seedHi << 32) | ($experiment->seedLo & 0xFFFFFFFF), count($experiment->split)), 1];

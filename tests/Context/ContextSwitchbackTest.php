@@ -2421,27 +2421,15 @@ class ContextSwitchbackTest extends TestCase {
 	 * later switchback is still exposed before the error is re-thrown.
 	 */
 	public function testAThrowingLoggerThatInstallsTheFirstSwitchbackStillExposesItBeforeRethrowing(): void {
-		$first = self::unitExperiment(2, 1, 'exp_a');
-		$first->unitType = 'user_id';
-		$first->variants = [(object) ['name' => 'A', 'config' => '{"k":1}'], (object) ['name' => 'B', 'config' => '{"k":2}']];
-		$second = self::unitExperiment(2, 2, 'exp_b');
-		$second->variants = $first->variants;
-		$switchback = self::switchback(2, null, 2, 'exp_b');
-		$switchback->variants = $first->variants;
-		$context = $this->createContext(self::dataOf($first, $second));
+		$later = self::unitExperiment(2, 2, 'exp_later');
+		$later->variants = [(object) ['name' => 'A', 'config' => '{"k":1}'], (object) ['name' => 'B', 'config' => '{"k":2}']];
+		$switchback = self::switchback(2, null, 2, 'exp_later');
+		$switchback->variants = $later->variants;
+		$context = $this->createContext(self::heldOutKeyData($later));
 		$this->now = self::$ANCHOR + 10;
-		$this->dataProvider->next = self::dataOf($first, $switchback);
-		$this->setLogger($context, new class implements \ABSmartly\SDK\Context\ContextEventLogger {
-			private bool $refreshed = false;
-
-			public function handleEvent(Context $context, \ABSmartly\SDK\Context\ContextEventLoggerEvent $event): void {
-				if ($event->getEvent() === \ABSmartly\SDK\Context\ContextEventLoggerEvent::Exposure && !$this->refreshed) {
-					$this->refreshed = true;
-					$context->refresh();
-					throw new \RuntimeException('logger failed');
-				}
-			}
-		});
+		$this->dataProvider->next = self::heldOutKeyData($switchback);
+		// The held-out first candidate does not win; its holdout exposure is the first one and fires the logger.
+		$this->setLogger($context, self::refreshOnFirstExposure(true));
 		try {
 			$context->getVariableValue('k', -1);
 			self::fail('the logger error is re-thrown');
@@ -2449,7 +2437,7 @@ class ContextSwitchbackTest extends TestCase {
 		catch (\RuntimeException $exception) {
 			self::assertSame('logger failed', $exception->getMessage());
 		}
-		self::assertSame(1, $context->getPendingCount());
+		self::assertSame(['holdout_all', 'exp_later'], array_column($this->publishExposures($context), 1));
 	}
 
 	public function testAVariableWalkHandOffDoesNotReplayAVisitedCandidate(): void {
@@ -2501,31 +2489,22 @@ class ContextSwitchbackTest extends TestCase {
 
 	/** A logger that closes the context mid-walk stops a later switchback from queueing an exposure that cannot publish. */
 	public function testASwitchbackIsNotQueuedAfterALoggerClosesTheContext(): void {
-		$variants = [(object) ['name' => 'A', 'config' => '{"other":1}'], (object) ['name' => 'B', 'config' => '{"other":2}']];
-		$unit = self::unitExperiment(2, 1, 'exp_unit');
-		$unit->variants = $variants;
-		$unit->variants[0]->config = '{"sb.arm":0}';
-		$unit->variants[1]->config = '{"sb.arm":0}';
-		$unit->unitType = 'user_id';
-		$switchback = self::switchback(2, null, 2);
-		$switchback->variants = [(object) ['name' => 'A', 'config' => '{"sb.arm":10}'], (object) ['name' => 'B', 'config' => '{"sb.arm":11}']];
-		$context = $this->createContext(self::dataOf($unit, $switchback));
+		$switchback = self::switchback(2, null, 2, 'exp_sb');
+		$switchback->variants = [(object) ['name' => 'A', 'config' => '{"k":10}'], (object) ['name' => 'B', 'config' => '{"k":11}']];
+		$context = $this->createContext(self::heldOutKeyData($switchback));
 		$this->now = self::$ANCHOR + 10;
-		$this->setLogger($context, new class implements \ABSmartly\SDK\Context\ContextEventLogger {
-			public array $events = [];
-
-			public function handleEvent(Context $context, \ABSmartly\SDK\Context\ContextEventLoggerEvent $event): void {
-				$this->events[] = $event->getEvent();
-				if ($event->getEvent() === \ABSmartly\SDK\Context\ContextEventLoggerEvent::Exposure && !$context->isClosed()) {
-					$context->close();
-				}
+		$this->setLogger($context, self::onContextEvent(static function (Context $context, $event) {
+			if ($event === 'Exposure' && !$context->isClosed()) {
+				$context->close();
 			}
-		});
-		$logger = self::privateValue($context, 'eventLogger');
-		self::assertSame(10 + self::$EXPECTED_2_ARMS[0], $context->getVariableValue('sb.arm', -1));
+		}));
+		$context->getVariableValue('k', -1);
 		self::assertTrue($context->isClosed());
 		self::assertSame(0, $context->getPendingCount());
-		self::assertSame(['Exposure', 'Publish', 'Close'], $logger->events);
+		// Only the held-out candidate's holdout exposure was published; the switchback never queued one.
+		self::assertSame([['holdout_all']], array_map(static function ($event) {
+			return array_column($event->exposures ?? [], 'name');
+		}, $this->eventHandler->submitted));
 	}
 
 	/** A cluster attribute's serializer that closes the context leaves no switchback exposure queued on it. */
@@ -3137,7 +3116,8 @@ class ContextSwitchbackTest extends TestCase {
 		self::assertSame(1, $context->getPendingCount());
 		$context->publish();
 		self::assertSame(0, $context->getPendingCount());
-		self::assertContains(['second'], array_map(static function ($event) {
+		// The nested publish leaves `first` to the send in flight, so each goal is submitted exactly once.
+		self::assertSame([['first'], ['second']], array_map(static function ($event) {
 			return array_column($event->goals ?? [], 'name');
 		}, $this->eventHandler->submitted));
 	}
@@ -3404,6 +3384,70 @@ class ContextSwitchbackTest extends TestCase {
 
 	public function loggerFailures(): array {
 		return ['exception' => [\LogicException::class], 'error' => [\Error::class]];
+	}
+
+	/** An Error logger for a later malformed experiment in the initial load already reads an earlier switchback as one. */
+	public function testAnInitialLoadErrorLoggerReadsAnIndexedSwitchbackAsASwitchback(): void {
+		$sb = self::switchback(2);
+		$sb->unitType = 'user_id';
+		$sb->fullOnVariant = 1;
+		$sb->switchbackClusters = self::clusters(self::$UNIT_TYPE, self::$CLUSTER_PATH);
+		$seen = [];
+		$logger = self::onContextEvent(static function (Context $context, $event) use (&$seen) {
+			if ($event === 'Error' && $seen === []) {
+				$seen = [$context->getTreatment('exp_sb'), $context->getPendingCount()];
+			}
+		});
+		$client = new \ABSmartly\SDK\Client\Client(new \ABSmartly\SDK\Client\ClientConfig('https://demo.absmartly.io/v1', 'k', 'website', 'production'));
+		$config = new \ABSmartly\SDK\Config($client);
+		$config->setContextEventHandler(new \ABSmartly\SDK\Tests\Mocks\ContextEventHandlerMock($client));
+		$contextConfig = (new \ABSmartly\SDK\Context\ContextConfig())->setUnit('user_id', 'u1')->setEventLogger($logger);
+		(new \ABSmartly\SDK\SDK($config))->createContextWithData($contextConfig, new ContextData([$sb, (object) ['id' => 9, 'name' => 'broken']]));
+		// No linked store_id unit: the switchback does not apply, so it serves control and records nothing.
+		self::assertSame([0, 0], $seen);
+	}
+
+	/** A cluster serializer that refreshes in different rules (same grid) cannot leave the old rule outcome cached. */
+	public function testARuleRefreshDuringClusterResolutionIsSeenByTheNextRead(): void {
+		$experiment = self::switchback(2);
+		$experiment->switchbackClusters = self::clusters(self::$UNIT_TYPE, 'geo/city');
+		$experiment->assignmentRules = self::ASSIGN_VARIANT_1;
+		$refreshed = clone $experiment;
+		$refreshed->assignmentRules = '{"rules":[{"type":"assign","environments":[],"variant":0}]}';
+		$context = $this->createContext(self::dataOf($experiment), null, []);
+		$this->dataProvider->next = self::dataOf($refreshed);
+		$this->setReadAttribute($context, 'geo', new class($context) implements \JsonSerializable {
+			private Context $context;
+			private bool $done = false;
+			public function __construct(Context $context) { $this->context = $context; }
+			public function jsonSerialize(): array {
+				if (!$this->done) { $this->done = true; $this->context->refresh(); }
+				return ['city' => 'store-42'];
+			}
+		});
+		$this->now = self::$ANCHOR + 10;
+		// The read in progress finishes on its own snapshot; the next one uses the refreshed rule.
+		self::assertSame(1, $context->peekTreatment('exp_sb'));
+		self::assertSame(0, $context->peekTreatment('exp_sb'));
+		self::assertSame(0, $context->getTreatment('exp_sb'));
+	}
+
+	/** A close() from an early-batch handler leaves the outer close() finalizing until it completes. */
+	public function testANestedCloseKeepsTheOuterCloseFinalizing(): void {
+		$context = $this->contextWithAnEarlierUnitExposure();
+		$context->trackWithProperties('g');
+		$seen = [];
+		$calls = 0;
+		$this->eventHandler->prerun = static function () use ($context, &$seen, &$calls) {
+			if (++$calls === 1) {
+				$context->close();
+				$seen = [$context->isFinalizing(), $context->isClosed()];
+			}
+		};
+		$context->close();
+		self::assertSame([true, false], $seen);
+		self::assertTrue($context->isClosed());
+		self::assertFalse($context->isFinalizing());
 	}
 
 }
