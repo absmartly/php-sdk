@@ -3450,4 +3450,35 @@ class ContextSwitchbackTest extends TestCase {
 		self::assertFalse($context->isFinalizing());
 	}
 
+	/**
+	 * A close() from the handler of a unit-data send that refreshed in the first switchback still closes, and the goal
+	 * the handler tracked is sent, whether the outer call was publish() or close().
+	 *
+	 * @dataProvider outerCalls
+	 */
+	public function testANestedCloseAfterAHandlerRefreshesInTheFirstSwitchbackCloses(string $outer): void {
+		$context = $this->createContext(self::dataOf(self::unitExperiment()));
+		$context->trackWithProperties('first');
+		$this->dataProvider->next = self::dataOf(self::unitExperiment(), self::switchback(2, null, 4, 'exp_sb'));
+		$calls = 0;
+		$this->eventHandler->prerun = static function () use ($context, &$calls) {
+			if (++$calls === 1) {
+				$context->refresh();
+				$context->trackWithProperties('second');
+				$context->close();
+			}
+		};
+		$context->{$outer}();
+		self::assertTrue($context->isClosed());
+		self::assertSame(0, $context->getPendingCount());
+		self::assertSame(1, $this->closeEventCount());
+		self::assertSame([['first'], ['second']], array_map(static function ($event) {
+			return array_column($event->goals ?? [], 'name');
+		}, $this->eventHandler->submitted));
+	}
+
+	public function outerCalls(): array {
+		return ['outer publish' => ['publish'], 'outer close' => ['close']];
+	}
+
 }

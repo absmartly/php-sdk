@@ -1986,7 +1986,10 @@ class Context {
 	public function flush(): void {
 		if (!$this->hasSwitchbacks) {
 			$this->flushEvents(false);
-			return;
+			// The send's handler refreshed in the first switchback and asked to close: finish that close here.
+			if (!$this->hasSwitchbacks || !$this->closeDeferred) {
+				return;
+			}
 		}
 		$this->flushSwitchbackEvents(false, false);
 	}
@@ -2409,7 +2412,7 @@ class Context {
 		}
 
 		if ($this->hasSwitchbacks) {
-			if ($this->switchbackPublishing) {
+			if ($this->switchbackPublishing || $this->mainBatchPublishing) {
 				// From a callback: the running publish completes the close once its work is drained.
 				$this->closeDeferred = true;
 			}
@@ -2428,6 +2431,11 @@ class Context {
 		try {
 			if ($this->getPendingCount() > 0) {
 				$this->flushEvents(true);
+			}
+			// The send's handler refreshed in the first switchback: finish through the switchback publisher.
+			if ($this->hasSwitchbacks) {
+				$this->flushSwitchbackEvents(true, true);
+				return;
 			}
 		}
 		finally {
