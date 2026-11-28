@@ -3559,4 +3559,32 @@ class ContextSwitchbackTest extends TestCase {
 		}, $this->eventHandler->submitted));
 	}
 
+	/** A unit-data publish that failed earlier cannot keep a later first-switchback nested close from completing. */
+	public function testANestedCloseAfterAnEarlierFailedUnitPublishStillCloses(): void {
+		$context = $this->createContext(self::dataOf(self::unitExperiment()));
+		$context->trackWithProperties('zero');
+		$calls = 0;
+		$this->eventHandler->prerun = static function () use ($context, &$calls) {
+			if (++$calls === 1) {
+				throw new \RuntimeException('collector down');
+			}
+			if ($calls === 2) {
+				$context->refresh();
+				$context->trackWithProperties('second');
+				$context->close();
+			}
+		};
+		@$context->publish();
+		self::assertSame(1, $context->getPendingCount());
+		$this->dataProvider->next = self::dataOf(self::unitExperiment(), self::switchback(2, null, 4, 'exp_sb'));
+		$context->trackWithProperties('first');
+		$context->publish();
+		self::assertTrue($context->isClosed());
+		self::assertSame(0, $context->getPendingCount());
+		self::assertSame(1, $this->closeEventCount());
+		self::assertSame([['zero', 'first'], ['second']], array_map(static function ($event) {
+			return array_column($event->goals ?? [], 'name');
+		}, $this->eventHandler->submitted));
+	}
+
 }
