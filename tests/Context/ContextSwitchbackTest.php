@@ -3481,4 +3481,82 @@ class ContextSwitchbackTest extends TestCase {
 		return ['outer publish' => ['publish'], 'outer close' => ['close']];
 	}
 
+	/** A unit-data context whose first send's handler refreshes in the first switchback and tracks `second`. */
+	private function contextRefreshingInTheFirstSwitchback(bool $failSecondSend): Context {
+		$context = $this->createContext(self::dataOf(self::unitExperiment()));
+		$context->trackWithProperties('first');
+		$this->dataProvider->next = self::dataOf(self::unitExperiment(), self::switchback(2, null, 4, 'exp_sb'));
+		$calls = 0;
+		$this->eventHandler->prerun = static function () use ($context, &$calls, $failSecondSend) {
+			++$calls;
+			if ($calls === 1) {
+				$context->refresh();
+				$context->trackWithProperties('second');
+			}
+			if ($failSecondSend && $calls === 2) {
+				throw new \RuntimeException('collector down');
+			}
+		};
+		return $context;
+	}
+
+	/** An outer close() whose send brought in the first switchback finishes through the switchback publisher and closes. */
+	public function testAnOuterCloseAfterAHandlerRefreshesInTheFirstSwitchbackCloses(): void {
+		$context = $this->contextRefreshingInTheFirstSwitchback(false);
+		$context->close();
+		self::assertTrue($context->isClosed());
+		self::assertSame(0, $context->getPendingCount());
+		self::assertSame(1, $this->closeEventCount());
+		self::assertSame([['first'], ['second']], array_map(static function ($event) {
+			return array_column($event->goals ?? [], 'name');
+		}, $this->eventHandler->submitted));
+	}
+
+	/** A failure of that completion send is re-thrown by close(), which leaves the context open and retryable. */
+	public function testAFailedCompletionAfterAHandlerRefreshesInTheFirstSwitchbackIsRethrown(): void {
+		$context = $this->contextRefreshingInTheFirstSwitchback(true);
+		$thrown = null;
+		try {
+			@$context->close();
+		}
+		catch (\RuntimeException $exception) {
+			$thrown = $exception->getMessage();
+		}
+		self::assertSame('collector down', $thrown);
+		self::assertFalse($context->isClosed());
+		self::assertSame(1, $context->getPendingCount());
+		self::assertSame(0, $this->closeEventCount());
+		$context->close();
+		self::assertTrue($context->isClosed());
+		self::assertSame(1, $this->closeEventCount());
+		self::assertSame([['first'], ['second']], array_map(static function ($event) {
+			return array_column($event->goals ?? [], 'name');
+		}, $this->eventHandler->submitted));
+	}
+
+	/** A failed send after a nested close that came with the first switchback is retried by the next publish(), not resent at once. */
+	public function testAFailedSendIsNotResentByTheSamePublishAfterAFirstSwitchbackNestedClose(): void {
+		$context = $this->createContext(self::dataOf(self::unitExperiment()));
+		$context->trackWithProperties('first');
+		$this->dataProvider->next = self::dataOf(self::unitExperiment(), self::switchback(2, null, 4, 'exp_sb'));
+		$calls = 0;
+		$this->eventHandler->prerun = static function () use ($context, &$calls) {
+			if (++$calls === 1) {
+				$context->refresh();
+				$context->trackWithProperties('second');
+				$context->close();
+				throw new \RuntimeException('collector down');
+			}
+		};
+		@$context->publish();
+		self::assertSame(1, $calls);
+		self::assertFalse($context->isClosed());
+		self::assertSame(2, $context->getPendingCount());
+		$context->publish();
+		self::assertTrue($context->isClosed());
+		self::assertSame([['first', 'second']], array_map(static function ($event) {
+			return array_column($event->goals ?? [], 'name');
+		}, $this->eventHandler->submitted));
+	}
+
 }

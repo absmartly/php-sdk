@@ -1985,9 +1985,11 @@ class Context {
 
 	public function flush(): void {
 		if (!$this->hasSwitchbacks) {
+			$this->switchbackPublishFailed = false;
 			$this->flushEvents(false);
-			// The send's handler refreshed in the first switchback and asked to close: finish that close here.
-			if (!$this->hasSwitchbacks || !$this->closeDeferred) {
+			// The send's handler refreshed in the first switchback and asked to close: finish that close here, unless the
+			// send failed, which leaves its batch and the close to the next publish(), as for switchback data.
+			if (!$this->hasSwitchbacks || !$this->closeDeferred || $this->switchbackPublishFailed) {
 				return;
 			}
 		}

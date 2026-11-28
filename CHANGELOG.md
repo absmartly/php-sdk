@@ -39,8 +39,9 @@
   as sticky unit experiments. PHP 1.3.0 assigns them by cluster and period, so running switchbacks can change
   treatment and publish one exposure per period under the serving unit. Upgrade every SDK serving a switchback.
 - With switchback data installed, publishing drains the current queue plus at most one pass of callback work.
-  A nested `close()` requests completion from the outer publish; callback work left after the final pass remains
-  queued and the context stays open. Check `isClosed()` and retry `close()` to finish. A failed top-level
+  A nested `close()` requests completion from the outer publish, including when the first switchback arrives
+  during that send (an outer `close()` then also finishes through the switchback publisher); callback work left
+  after the final pass remains queued and the context stays open. Check `isClosed()` and retry `close()` to finish. A failed top-level
   `close()` followed by `publish()` does not close the context, as for unit data.
 - Non-switchback PHP 1.2.0 runtime, public model API and serialization are retained, including holdouts,
   assignment rules, shared variable lookup, and PHP 7.4 support.
