@@ -3587,4 +3587,38 @@ class ContextSwitchbackTest extends TestCase {
 		}, $this->eventHandler->submitted));
 	}
 
+	/**
+	 * A cluster serializer that reads the same period and then refreshes in a different rule: the outer read keeps its
+	 * snapshot, but the slot it leaves must not carry the refreshed rule key beside the old rule's variant.
+	 */
+	public function testANestedReadBeforeARuleRefreshDoesNotHideTheRefreshedRule(): void {
+		$experiment = self::switchback(2);
+		$experiment->switchbackClusters = self::clusters(self::$UNIT_TYPE, self::$CLUSTER_PATH, 'device_id', 'geo/city');
+		$experiment->assignmentRules = self::ASSIGN_VARIANT_1;
+		$refreshed = clone $experiment;
+		$refreshed->assignmentRules = '{"rules":[{"type":"assign","environments":[],"variant":0}]}';
+		$context = $this->createContext(self::dataOf($experiment), [self::$UNIT_TYPE => self::$UID, 'device_id' => 'd1']);
+		$this->dataProvider->next = self::dataOf($refreshed);
+		$geo = new class($context) implements \JsonSerializable {
+			private Context $context;
+			private bool $done = false;
+			public $nested = null;
+			public function __construct(Context $context) { $this->context = $context; }
+			public function jsonSerialize(): array {
+				if (!$this->done) {
+					$this->done = true;
+					$this->nested = $this->context->peekTreatment('exp_sb');
+					$this->context->refresh();
+				}
+				return ['city' => 'store-42'];
+			}
+		};
+		$this->setReadAttribute($context, 'geo', $geo);
+		$this->now = self::$ANCHOR + 10;
+		self::assertSame(1, $context->peekTreatment('exp_sb'));
+		self::assertSame(1, $geo->nested);
+		self::assertSame(0, $context->peekTreatment('exp_sb'));
+		self::assertSame(0, $context->getTreatment('exp_sb'));
+	}
+
 }

@@ -1086,7 +1086,7 @@ class Context {
 		$nested = $this->assignmentCache[$cacheKey] ?? null;
 		if ($nested !== null && $nested !== $cached && ($nested->switchback ?? null) !== null
 			&& ($this->switchbackSources[$experimentName]->generation ?? null) === $sources->generation
-			&& $this->switchbackAssignmentCurrent($experimentName, $nested, $experiment)) {
+			&& $this->switchbackAssignmentCurrent($experimentName, $nested, $experiment, $ruleKey)) {
 			$nested->switchback->readAt = $now;
 			return $nested;
 		}
@@ -1184,7 +1184,7 @@ class Context {
 	 * and audience outcome. A grid change starts a new generation, which drops the slot before this is asked. Seed and
 	 * split edits keep it, as for unit experiments.
 	 */
-	private function switchbackAssignmentCurrent(string $experimentName, Assignment $assignment, ExperimentVariables $experiment): bool {
+	private function switchbackAssignmentCurrent(string $experimentName, Assignment $assignment, ExperimentVariables $experiment, ?string $ruleKey = null): bool {
 		if (array_key_exists($experimentName, $this->overrides)) {
 			return $assignment->overridden && $assignment->variant === $this->overrides[$experimentName];
 		}
@@ -1208,7 +1208,8 @@ class Context {
 			return true;
 		}
 
-		$ruleKey = $this->ruleKey($data);
+		// A read that captured its rule key before a callback could refresh validates against that snapshot.
+		$ruleKey = $ruleKey ?? $this->ruleKey($data);
 		if ($this->attrsSeq > $assignment->attrsSeq || $ruleKey !== $assignment->ruleKey) {
 			$attrsSeq = $this->attrsSeq;
 			if ($ruleKey !== $assignment->ruleKey || $data->assignmentRules !== null) {
