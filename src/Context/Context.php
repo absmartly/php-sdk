@@ -1086,7 +1086,10 @@ class Context {
 		$nested = $this->assignmentCache[$cacheKey] ?? null;
 		if ($nested !== null && $nested !== $cached && ($nested->switchback ?? null) !== null
 			&& ($this->switchbackSources[$experimentName]->generation ?? null) === $sources->generation
-			&& $this->switchbackAssignmentCurrent($experimentName, $nested, $experiment, $ruleKey)) {
+			// The outer read's own rule snapshot, or the experiment a nested refresh installed (refresh, then read).
+			&& ($this->switchbackAssignmentCurrent($experimentName, $nested, $experiment, $ruleKey)
+				|| (($installed = $this->getExperiment($experimentName)) !== null && $installed !== $experiment
+					&& $this->switchbackAssignmentCurrent($experimentName, $nested, $installed)))) {
 			$nested->switchback->readAt = $now;
 			return $nested;
 		}

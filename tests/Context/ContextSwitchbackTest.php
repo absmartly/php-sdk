@@ -3621,4 +3621,63 @@ class ContextSwitchbackTest extends TestCase {
 		self::assertSame(0, $context->getTreatment('exp_sb'));
 	}
 
+	/** A cluster serializer that reads after the refresh it triggered: rules refreshed, then a nested getTreatment. */
+	private function serializerThatRefreshesThenReads(Context $context, bool $get) {
+		return new class($context, $get) implements \JsonSerializable {
+			private Context $context;
+			private bool $get;
+			private bool $done = false;
+			public $nested = null;
+			public function __construct(Context $context, bool $get) { $this->context = $context; $this->get = $get; }
+			public function jsonSerialize(): array {
+				if (!$this->done) {
+					$this->done = true;
+					$this->context->refresh();
+					$this->nested = $this->get ? $this->context->getTreatment('exp_sb') : $this->context->peekTreatment('exp_sb');
+				}
+				return ['city' => 'store-42'];
+			}
+		};
+	}
+
+	/** A refresh then a nested read inside the serializer: the outer read takes the nested, refreshed slot and exposes once. */
+	public function testARefreshThenNestedGetInTheSerializerExposesOnce(): void {
+		$experiment = self::switchback(2);
+		$experiment->switchbackClusters = self::clusters(self::$UNIT_TYPE, self::$CLUSTER_PATH, 'device_id', 'geo/city');
+		$experiment->assignmentRules = self::ASSIGN_VARIANT_1;
+		$refreshed = clone $experiment;
+		$refreshed->assignmentRules = '{"rules":[{"type":"assign","environments":[],"variant":0}]}';
+		$context = $this->createContext(self::dataOf($experiment), [self::$UNIT_TYPE => self::$UID, 'device_id' => 'd1']);
+		$this->dataProvider->next = self::dataOf($refreshed);
+		$geo = $this->serializerThatRefreshesThenReads($context, true);
+		$this->setReadAttribute($context, 'geo', $geo);
+		$this->now = self::$ANCHOR + 10;
+		self::assertSame(0, $context->getTreatment('exp_sb'));
+		self::assertSame(0, $geo->nested);
+		self::assertSame(0, $context->getTreatment('exp_sb'));
+		self::assertSame([self::exposure(1, 'exp_sb', self::$UNIT_TYPE, 0, self::$ANCHOR + 10, false, true, false, false, false, false, true)],
+			$this->publishExposures($context));
+	}
+
+	/**
+	 * A serializer refresh that changes the grid (a new generation) and then reads: the outer read still finishes on its
+	 * own snapshot rather than taking the new generation's slot, so each generation's slot records its own exposure.
+	 */
+	public function testANestedSlotOfANewGenerationIsNotReusedByTheOuterRead(): void {
+		$experiment = self::switchback(2);
+		$experiment->switchbackClusters = self::clusters(self::$UNIT_TYPE, self::$CLUSTER_PATH, 'device_id', 'geo/city');
+		$experiment->assignmentRules = self::ASSIGN_VARIANT_1;
+		$refreshed = clone $experiment;
+		$refreshed->switchbackPeriodMs = 2 * self::$HOUR;
+		$context = $this->createContext(self::dataOf($experiment), [self::$UNIT_TYPE => self::$UID, 'device_id' => 'd1']);
+		$this->dataProvider->next = self::dataOf($refreshed);
+		$geo = $this->serializerThatRefreshesThenReads($context, true);
+		$this->setReadAttribute($context, 'geo', $geo);
+		$this->now = self::$ANCHOR + 10;
+		self::assertSame(1, $context->getTreatment('exp_sb'));
+		self::assertSame(1, $geo->nested);
+		self::assertSame(1, $context->getTreatment('exp_sb'));
+		self::assertCount(2, $this->publishExposures($context));
+	}
+
 }
