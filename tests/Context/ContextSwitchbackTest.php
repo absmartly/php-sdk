@@ -3713,11 +3713,14 @@ class ContextSwitchbackTest extends TestCase {
 		$refreshed = clone $experiment;
 		$refreshed->assignmentRules = '{"rules":[{"type":"assign","environments":[],"variant":0}]}';
 		$context = null;
-		$context = $this->contextWithASerializerCallback($experiment, $refreshed, static function () use (&$context) {
-			self::assertSame(1, $context->getTreatment('exp_sb'));
+		$nested = null;
+		// The SDK swallows a serializer's exceptions, so the nested read is recorded and asserted after the outer one.
+		$context = $this->contextWithASerializerCallback($experiment, $refreshed, static function () use (&$context, &$nested) {
+			$nested = $context->getTreatment('exp_sb');
 			$context->refresh();
 		});
 		self::assertSame(1, $context->getTreatment('exp_sb'));
+		self::assertSame(1, $nested);
 		self::assertSame(0, $context->getTreatment('exp_sb'));
 		self::assertSame([
 			self::exposure(1, 'exp_sb', self::$UNIT_TYPE, 1, self::$ANCHOR + 10, false, true, false, false, false, false, true),
@@ -3731,11 +3734,13 @@ class ContextSwitchbackTest extends TestCase {
 		$refreshed = clone $experiment;
 		$refreshed->fullOnVariant = 1;
 		$context = null;
-		$context = $this->contextWithASerializerCallback($experiment, $refreshed, static function () use (&$context) {
+		$nested = null;
+		$context = $this->contextWithASerializerCallback($experiment, $refreshed, static function () use (&$context, &$nested) {
 			$context->refresh();
-			self::assertSame(1, $context->getTreatment('exp_sb'));
+			$nested = $context->getTreatment('exp_sb');
 		});
 		self::assertSame(1, $context->getTreatment('exp_sb'));
+		self::assertSame(1, $nested);
 		self::assertSame(1, $context->getTreatment('exp_sb'));
 		self::assertSame([self::exposure(1, 'exp_sb', self::$UNIT_TYPE, 1, self::$ANCHOR + 10, true, true, false, true)],
 			$this->publishExposures($context));
@@ -3748,12 +3753,14 @@ class ContextSwitchbackTest extends TestCase {
 		$refreshed = clone $experiment;
 		$refreshed->assignmentRules = '{"rules":[{"type":"assign","environments":[],"variant":0}]}';
 		$context = null;
-		$context = $this->contextWithASerializerCallback($experiment, $refreshed, static function () use (&$context) {
+		$nested = null;
+		$context = $this->contextWithASerializerCallback($experiment, $refreshed, static function () use (&$context, &$nested) {
 			$context->refresh();
-			self::assertSame(0, $context->peekTreatment('exp_sb'));
+			$nested = $context->peekTreatment('exp_sb');
 			$context->setOverride('exp_sb', 1);
 		});
 		self::assertSame(1, $context->getTreatment('exp_sb'));
+		self::assertSame(0, $nested);
 		self::assertSame(1, $context->getTreatment('exp_sb'));
 		self::assertSame([self::exposure(1, 'exp_sb', self::$UNIT_TYPE, 1, self::$ANCHOR + 10, false, true, true)],
 			$this->publishExposures($context));
@@ -3766,12 +3773,14 @@ class ContextSwitchbackTest extends TestCase {
 		$refreshed = clone $experiment;
 		$refreshed->assignmentRules = '{"rules":[{"type":"assign","environments":[],"variant":0}]}';
 		$context = null;
-		$context = $this->contextWithASerializerCallback($experiment, $refreshed, static function () use (&$context) {
+		$nested = null;
+		$context = $this->contextWithASerializerCallback($experiment, $refreshed, static function () use (&$context, &$nested) {
 			$context->refresh();
-			self::assertSame(0, $context->getTreatment('exp_sb'));
+			$nested = $context->getTreatment('exp_sb');
 		});
 		$counts = self::countEvaluations($context);
 		self::assertSame(0, $context->getTreatment('exp_sb'));
+		self::assertSame(0, $nested);
 		// The outer read's own resolution, the nested read's, and one check of the slot against the outer snapshot.
 		self::assertSame(3, $counts->rules);
 		self::assertSame(0, $context->getTreatment('exp_sb'));
