@@ -3677,7 +3677,106 @@ class ContextSwitchbackTest extends TestCase {
 		self::assertSame(1, $context->getTreatment('exp_sb'));
 		self::assertSame(1, $geo->nested);
 		self::assertSame(1, $context->getTreatment('exp_sb'));
-		self::assertCount(2, $this->publishExposures($context));
+		// One exposure for the new generation's nested slot and one for the outer read's own slot, each rule-assigned.
+		self::assertSame([
+			self::exposure(1, 'exp_sb', self::$UNIT_TYPE, 1, self::$ANCHOR + 10, false, true, false, false, false, false, true),
+			self::exposure(1, 'exp_sb', self::$UNIT_TYPE, 1, self::$ANCHOR + 10, false, true, false, false, false, false, true),
+		], $this->publishExposures($context));
+	}
+
+	/** A two-source switchback whose cluster serializer runs $callback once, with $refreshed queued for refresh(). */
+	private function contextWithASerializerCallback(object $experiment, object $refreshed, callable $callback): Context {
+		$experiment->switchbackClusters = self::clusters(self::$UNIT_TYPE, self::$CLUSTER_PATH, 'device_id', 'geo/city');
+		$refreshed->switchbackClusters = $experiment->switchbackClusters;
+		$context = $this->createContext(self::dataOf($experiment), [self::$UNIT_TYPE => self::$UID, 'device_id' => 'd1']);
+		$this->dataProvider->next = self::dataOf($refreshed);
+		$this->now = self::$ANCHOR + 10;
+		$this->setReadAttribute($context, 'geo', new class($callback) implements \JsonSerializable {
+			private $callback;
+			private bool $done = false;
+			public function __construct(callable $callback) { $this->callback = $callback; }
+			public function jsonSerialize(): array {
+				if (!$this->done) {
+					$this->done = true;
+					($this->callback)();
+				}
+				return ['city' => 'store-42'];
+			}
+		});
+		return $context;
+	}
+
+	/** A nested exposed read made before the refresh is the outer read's slot; the next read uses the refreshed rule. */
+	public function testAnExposedNestedSlotFromBeforeARefreshIsReusedByTheOuterRead(): void {
+		$experiment = self::switchback(2);
+		$experiment->assignmentRules = self::ASSIGN_VARIANT_1;
+		$refreshed = clone $experiment;
+		$refreshed->assignmentRules = '{"rules":[{"type":"assign","environments":[],"variant":0}]}';
+		$context = null;
+		$context = $this->contextWithASerializerCallback($experiment, $refreshed, static function () use (&$context) {
+			self::assertSame(1, $context->getTreatment('exp_sb'));
+			$context->refresh();
+		});
+		self::assertSame(1, $context->getTreatment('exp_sb'));
+		self::assertSame(0, $context->getTreatment('exp_sb'));
+		self::assertSame([
+			self::exposure(1, 'exp_sb', self::$UNIT_TYPE, 1, self::$ANCHOR + 10, false, true, false, false, false, false, true),
+			self::exposure(1, 'exp_sb', self::$UNIT_TYPE, 0, self::$ANCHOR + 10, false, true, false, false, false, false, true),
+		], $this->publishExposures($context));
+	}
+
+	/** A refresh that changes full-on, then a nested read: the outer read takes the refreshed slot, so it exposes once. */
+	public function testANestedSlotAfterAFullOnRefreshIsReusedByTheOuterRead(): void {
+		$experiment = self::switchback(2);
+		$refreshed = clone $experiment;
+		$refreshed->fullOnVariant = 1;
+		$context = null;
+		$context = $this->contextWithASerializerCallback($experiment, $refreshed, static function () use (&$context) {
+			$context->refresh();
+			self::assertSame(1, $context->getTreatment('exp_sb'));
+		});
+		self::assertSame(1, $context->getTreatment('exp_sb'));
+		self::assertSame(1, $context->getTreatment('exp_sb'));
+		self::assertSame([self::exposure(1, 'exp_sb', self::$UNIT_TYPE, 1, self::$ANCHOR + 10, true, true, false, true)],
+			$this->publishExposures($context));
+	}
+
+	/** An override set in the serializer after a nested read still wins: the reused slot is validated, not trusted. */
+	public function testAnOverrideSetAfterTheNestedReadIsNotHiddenByTheReusedSlot(): void {
+		$experiment = self::switchback(2);
+		$experiment->assignmentRules = self::ASSIGN_VARIANT_1;
+		$refreshed = clone $experiment;
+		$refreshed->assignmentRules = '{"rules":[{"type":"assign","environments":[],"variant":0}]}';
+		$context = null;
+		$context = $this->contextWithASerializerCallback($experiment, $refreshed, static function () use (&$context) {
+			$context->refresh();
+			self::assertSame(0, $context->peekTreatment('exp_sb'));
+			$context->setOverride('exp_sb', 1);
+		});
+		self::assertSame(1, $context->getTreatment('exp_sb'));
+		self::assertSame(1, $context->getTreatment('exp_sb'));
+		self::assertSame([self::exposure(1, 'exp_sb', self::$UNIT_TYPE, 1, self::$ANCHOR + 10, false, true, true)],
+			$this->publishExposures($context));
+	}
+
+	/** Taking the refreshed nested slot leaves it acknowledged: later reads evaluate the rules no further. */
+	public function testAReusedRefreshedSlotIsNotRevalidatedOnLaterReads(): void {
+		$experiment = self::switchback(2);
+		$experiment->assignmentRules = self::ASSIGN_VARIANT_1;
+		$refreshed = clone $experiment;
+		$refreshed->assignmentRules = '{"rules":[{"type":"assign","environments":[],"variant":0}]}';
+		$context = null;
+		$context = $this->contextWithASerializerCallback($experiment, $refreshed, static function () use (&$context) {
+			$context->refresh();
+			self::assertSame(0, $context->getTreatment('exp_sb'));
+		});
+		$counts = self::countEvaluations($context);
+		self::assertSame(0, $context->getTreatment('exp_sb'));
+		// The outer read's own resolution, the nested read's, and one check of the slot against the outer snapshot.
+		self::assertSame(3, $counts->rules);
+		self::assertSame(0, $context->getTreatment('exp_sb'));
+		self::assertSame(0, $context->peekTreatment('exp_sb'));
+		self::assertSame(3, $counts->rules);
 	}
 
 }
