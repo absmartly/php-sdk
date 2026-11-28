@@ -3667,7 +3667,6 @@ class ContextSwitchbackTest extends TestCase {
 		$experiment = self::switchback(2);
 		$experiment->switchbackClusters = self::clusters(self::$UNIT_TYPE, self::$CLUSTER_PATH, 'device_id', 'geo/city');
 		$experiment->assignmentRules = self::ASSIGN_VARIANT_1;
-		// A different forced arm in each generation shows which snapshot every read used.
 		$refreshed = clone $experiment;
 		$refreshed->switchbackPeriodMs = 2 * self::$HOUR;
 		$refreshed->assignmentRules = '{"rules":[{"type":"assign","environments":[],"variant":0}]}';
@@ -3693,11 +3692,10 @@ class ContextSwitchbackTest extends TestCase {
 		};
 		$this->setReadAttribute($context, 'geo', $geo);
 		$this->now = self::$ANCHOR + 10;
-		// The outer read finishes on its own snapshot (arm 1); the nested read used the new generation (arm 0).
+		// Outer read: old generation, arm 1. Nested read: new generation, arm 0.
 		self::assertSame(1, $context->getTreatment('exp_sb'));
 		self::assertSame(0, $geo->nested);
 		self::assertNotNull($geo->slot);
-		// The outer read did not overwrite the new generation's slot, so the next read serves it.
 		self::assertSame($geo->slot, $this->switchbackSlot($context));
 		self::assertSame(0, $context->getTreatment('exp_sb'));
 		self::assertSame([
@@ -3716,7 +3714,10 @@ class ContextSwitchbackTest extends TestCase {
 		return null;
 	}
 
-	/** A two-source switchback whose cluster serializer runs $callback once, with $refreshed queued for refresh(). */
+	/**
+	 * A two-source switchback whose cluster serializer runs $callback once, with $refreshed queued for refresh(). The SDK
+	 * ignores exceptions a serializer throws, so callers record nested reads and assert them after the outer read.
+	 */
 	private function contextWithASerializerCallback(object $experiment, object $refreshed, callable $callback): Context {
 		$experiment->switchbackClusters = self::clusters(self::$UNIT_TYPE, self::$CLUSTER_PATH, 'device_id', 'geo/city');
 		$refreshed->switchbackClusters = $experiment->switchbackClusters;
@@ -3746,7 +3747,6 @@ class ContextSwitchbackTest extends TestCase {
 		$refreshed->assignmentRules = '{"rules":[{"type":"assign","environments":[],"variant":0}]}';
 		$context = null;
 		$nested = null;
-		// The SDK swallows a serializer's exceptions, so the nested read is recorded and asserted after the outer one.
 		$context = $this->contextWithASerializerCallback($experiment, $refreshed, static function () use (&$context, &$nested) {
 			$nested = $context->getTreatment('exp_sb');
 			$context->refresh();
@@ -3813,7 +3813,7 @@ class ContextSwitchbackTest extends TestCase {
 		$counts = self::countEvaluations($context);
 		self::assertSame(0, $context->getTreatment('exp_sb'));
 		self::assertSame(0, $nested);
-		// The outer read's own resolution, the nested read's, and one check of the slot against the outer snapshot.
+		// Outer and nested resolutions, plus one check of the slot against the outer snapshot.
 		self::assertSame(3, $counts->rules);
 		self::assertSame(0, $context->getTreatment('exp_sb'));
 		self::assertSame(0, $context->peekTreatment('exp_sb'));
