@@ -1,0 +1,64 @@
+<?php
+
+namespace ABSmartly\SDK\Tests\Http;
+
+use ABSmartly\SDK\Exception\HttpClientError;
+use ABSmartly\SDK\Http\ContentCoding;
+use PHPUnit\Framework\TestCase;
+
+use function brotli_compress;
+use function function_exists;
+use function gzencode;
+
+class ContentCodingTest extends TestCase {
+	private const BODY = '{"experiments":[]}';
+
+	public function testSupportedListsGzipWithZlibAndBrOnlyWithTheBrotliExtension(): void {
+		$expected = function_exists('brotli_uncompress') ? ['br', 'gzip'] : ['gzip'];
+		self::assertSame($expected, ContentCoding::supported());
+		self::assertSame(function_exists('brotli_uncompress') ? 'br, gzip' : 'gzip', ContentCoding::acceptEncoding(ContentCoding::supported()));
+		self::assertNull(ContentCoding::acceptEncoding([]));
+	}
+
+	public function testABodyWithoutACodingIsReturnedUnchanged(): void {
+		self::assertSame(self::BODY, ContentCoding::decode(self::BODY, '', ['gzip']));
+		self::assertSame(self::BODY, ContentCoding::decode(self::BODY, 'identity', ['gzip']));
+		self::assertSame('', ContentCoding::decode('', '', ['gzip']));
+	}
+
+	public function testDecodesGzipCaseInsensitivelyAndItsAlias(): void {
+		self::assertSame(self::BODY, ContentCoding::decode(gzencode(self::BODY), 'gzip', ['gzip']));
+		self::assertSame(self::BODY, ContentCoding::decode(gzencode(self::BODY), ' GZIP ', ['gzip']));
+		self::assertSame(self::BODY, ContentCoding::decode(gzencode(self::BODY), 'x-gzip', ['gzip']));
+	}
+
+	public function testUndoesSeveralCodingsLastFirst(): void {
+		self::assertSame(self::BODY, ContentCoding::decode(gzencode(gzencode(self::BODY)), 'gzip, gzip', ['gzip']));
+		self::assertSame(self::BODY, ContentCoding::decode(gzencode(self::BODY), 'identity, gzip', ['gzip']));
+	}
+
+	public function testACodingThatWasNotAdvertisedIsLeftAsReceived(): void {
+		$gzip = gzencode(self::BODY);
+		self::assertSame($gzip, ContentCoding::decode($gzip, 'gzip', []));
+		self::assertSame('raw', ContentCoding::decode('raw', 'deflate', ['gzip']));
+		self::assertSame('raw', ContentCoding::decode('raw', 'zstd', ['br', 'gzip']));
+	}
+
+	public function testABodyThatDoesNotDecodeThrows(): void {
+		$this->expectException(HttpClientError::class);
+		$this->expectExceptionMessage('HTTP Client failed to decode the gzip response body');
+		ContentCoding::decode(self::BODY, 'gzip', ['gzip']);
+	}
+
+	public function testDecodesBrotli(): void {
+		if (!function_exists('brotli_compress')) {
+			self::markTestSkipped('ext-brotli is not loaded');
+		}
+		self::assertSame(self::BODY, ContentCoding::decode(brotli_compress(self::BODY), 'br', ['br', 'gzip']));
+	}
+
+	public function testHasHeaderIgnoresCase(): void {
+		self::assertTrue(ContentCoding::hasHeader(['accept-encoding' => 'identity'], 'Accept-Encoding'));
+		self::assertFalse(ContentCoding::hasHeader(['X-Agent' => 'a'], 'Accept-Encoding'));
+	}
+}

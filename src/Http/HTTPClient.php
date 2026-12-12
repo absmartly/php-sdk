@@ -30,6 +30,7 @@ use const CURLINFO_EFFECTIVE_URL;
 use const CURLINFO_HTTP_CODE;
 use const CURLOPT_CONNECTTIMEOUT_MS;
 use const CURLOPT_CUSTOMREQUEST;
+use const CURLOPT_ENCODING;
 use const CURLOPT_HTTPHEADER;
 use const CURLOPT_MAXREDIRS;
 use const CURLOPT_POSTFIELDS;
@@ -66,12 +67,21 @@ class HTTPClient implements HttpClientInterface {
 	 */
 	public int $totalTimeout = 0;
 
+	/** Whether the handle's last request enabled response decoding (CURLOPT_ENCODING). */
+	private bool $contentDecoding = false;
+
 	private const RETRY_BASE_DELAY_MS = 50;
 	private const RETRY_MAX_DELAY_MS = 1000;
 	// 50ms << 5 already exceeds the 1s cap; capping the shift keeps it from overflowing on large retry counts.
 	private const RETRY_MAX_SHIFT = 5;
 
 	private function setupRequest(string $url, array $query = [], array $headers = [], string $type = 'GET', ?string $data = null): void {
+		$decode = $type === 'GET' && !ContentCoding::hasHeader($headers, 'Accept-Encoding');
+		if ($this->contentDecoding && !$decode && PHP_VERSION_ID < 80100) {
+			// Before PHP 8.1 a null CURLOPT_ENCODING is set as "", which keeps decoding on; only a new handle drops it.
+			$this->curlHandle = null;
+			$this->contentDecoding = false;
+		}
 		$this->curlInit();
 		$flatHeaders = [];
 		foreach ($headers as $header => $value) {
@@ -94,6 +104,12 @@ class HTTPClient implements HttpClientInterface {
 		curl_setopt($this->curlHandle, CURLOPT_HTTPHEADER, $flatHeaders);
 		curl_setopt($this->curlHandle, CURLOPT_CUSTOMREQUEST, $type);
 		curl_setopt($this->curlHandle, CURLOPT_POSTFIELDS, $data);
+		// A GET advertises every content coding the linked libcurl decodes (gzip, br when built with brotli, ...) and gets
+		// the response decoded. PUT, POST and a GET with the caller's own Accept-Encoding are sent with none, as before.
+		if ($decode !== $this->contentDecoding) {
+			curl_setopt($this->curlHandle, CURLOPT_ENCODING, $decode ? '' : null);
+			$this->contentDecoding = $decode;
+		}
 	}
 
 	/**
@@ -225,6 +241,9 @@ class HTTPClient implements HttpClientInterface {
 		// curl_close() is a no-op since PHP 8.0 and deprecated since 8.5.
 		if (isset($this->curlHandle) && PHP_VERSION_ID < 80000) {
 			curl_close($this->curlHandle);
+			// A closed handle is not reused, nor closed again by __destruct().
+			$this->curlHandle = null;
+			$this->contentDecoding = false;
 		}
 	}
 

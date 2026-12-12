@@ -7,8 +7,22 @@ use ABSmartly\SDK\Client\Client;
 use ABSmartly\SDK\Client\ClientConfig;
 use ABSmartly\SDK\Config;
 use ABSmartly\SDK\Context\ContextConfig;
+use ABSmartly\SDK\Http\HTTPClient;
+use ABSmartly\SDK\Http\HttpClientInterface;
 use ABSmartly\SDK\Http\ReactHttpClient;
 use PHPUnit\Framework\TestCase;
+
+/** HTTPClient over the loopback server's plain HTTP; HTTPClient itself only allows HTTPS. */
+class PlainHttpHTTPClient extends HTTPClient {
+	protected function transfer(int $timeoutMs) {
+		$handle = new \ReflectionProperty(HTTPClient::class, 'curlHandle');
+		if (PHP_VERSION_ID < 80100) {
+			$handle->setAccessible(true);
+		}
+		curl_setopt($handle->getValue($this), CURLOPT_PROTOCOLS, CURLPROTO_HTTP);
+		return parent::transfer($timeoutMs);
+	}
+}
 
 /**
  * ReactHttpClient supports the loopback HTTP server; curl HTTPClient requires HTTPS.
@@ -207,5 +221,49 @@ class LocalServerIntegrationTest extends TestCase {
 			static fn($e) => [$e['id'], $e['name'], $e['unit'], $e['variant']], $body['exposures'] ?? []));
 
 		$sdk->close();
+	}
+
+	private function contextOverHttp(HttpClientInterface $httpClient): array {
+		file_put_contents($this->contextFile, (string) file_get_contents(__DIR__ . '/../Fixtures/json/context.json'));
+		$clientConfig = new ClientConfig("http://127.0.0.1:{$this->port}", 'test-api-key', 'website', 'dev');
+		$sdk = new SDK(new Config(new Client($clientConfig, $httpClient)));
+
+		$contextConfig = new ContextConfig();
+		$contextConfig->setUnit('session_id', 'e791e240fcd3df7d238cfc285f475e8152fcc0ec');
+		$context = $sdk->createContext($contextConfig);
+		self::assertTrue($context->isReady());
+		self::assertSame(1, $context->getTreatment('exp_test_ab'));
+		$context->refresh();
+		self::assertFalse($context->isFailed());
+		$context->publish();
+		$sdk->close();
+
+		$gets = array_values(array_filter($this->recordedRequests(), static fn($r) => $r['method'] === 'GET'));
+		$puts = array_values(array_filter($this->recordedRequests(), static fn($r) => $r['method'] === 'PUT'));
+		self::assertCount(2, $gets, 'expected the create and the refresh GET /context');
+		self::assertCount(1, $puts, 'expected one PUT /context');
+		return [$gets, $puts[0]];
+	}
+
+	/** The context GET (create and refresh) advertises gzip, gets a gzip body and decodes it; the PUT advertises none. */
+	public function testReactHttpClientFetchesTheContextCompressed(): void {
+		[$gets, $put] = $this->contextOverHttp(new ReactHttpClient());
+
+		$expected = function_exists('brotli_uncompress') ? 'br, gzip' : 'gzip';
+		self::assertSame([$expected, $expected], array_map(static fn($r) => $r['headers']['accept-encoding'] ?? null, $gets));
+		self::assertArrayNotHasKey('accept-encoding', $put['headers']);
+	}
+
+	public function testCurlHTTPClientFetchesTheContextCompressed(): void {
+		[$gets, $put] = $this->contextOverHttp(new PlainHttpHTTPClient());
+
+		foreach ($gets as $get) {
+			$codings = array_map('trim', explode(',', $get['headers']['accept-encoding'] ?? ''));
+			self::assertContains('gzip', $codings);
+			if (curl_version()['features'] & CURL_VERSION_BROTLI) {
+				self::assertContains('br', $codings);
+			}
+		}
+		self::assertArrayNotHasKey('accept-encoding', $put['headers']);
 	}
 }

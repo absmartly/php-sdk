@@ -38,12 +38,21 @@ class ReactHttpClient implements AsyncHttpClientInterface {
 		$this->browser = $browser ?? new Browser();
 	}
 
+	/**
+	 * Sends a GET. Unless $headers sets Accept-Encoding, it advertises the response codings this PHP can decode (gzip
+	 * with ext-zlib, br with ext-brotli); a response served with one of them is decoded.
+	 */
 	public function getAsync(string $url, array $query = [], array $headers = []): PromiseInterface {
 		$url = $this->buildUrl($url, $query);
+		// A caller's own Accept-Encoding is sent as is and its response left undecoded, as before.
+		$codings = ContentCoding::hasHeader($headers, 'Accept-Encoding') ? [] : ContentCoding::supported();
+		if ($codings) {
+			$headers['Accept-Encoding'] = ContentCoding::acceptEncoding($codings);
+		}
 		return $this->withRetries(fn(?float $timeoutSeconds) => $this->browser
 			->withTimeout($timeoutSeconds ?? false)
 			->get($url, $headers)
-			->then(fn($response) => $this->toResponse($response)));
+			->then(fn($response) => $this->toResponse($response, $codings)));
 	}
 
 	public function putAsync(string $url, array $query = [], array $headers = [], string $body = ''): PromiseInterface {
@@ -314,10 +323,21 @@ class ReactHttpClient implements AsyncHttpClientInterface {
 			: rtrim($url, '&') . "&$queryParams";
 	}
 
-	private function toResponse($reactResponse): Response {
+	/** @param string[] $codings The content codings the request advertised; a response in one of them is decoded. */
+	private function toResponse($reactResponse, array $codings = []): Response {
 		$response = new Response();
 		$response->status = $reactResponse->getStatusCode();
 		$response->content = (string) $reactResponse->getBody();
+		if ($codings) {
+			try {
+				$response->content = ContentCoding::decode($response->content, $reactResponse->getHeaderLine('Content-Encoding'), $codings);
+			} catch (HttpClientError $e) {
+				// An error response is reported below with its body as received.
+				if ($response->status < 400) {
+					throw $e;
+				}
+			}
+		}
 
 		if ($response->status >= 400) {
 			throw new HttpClientError(

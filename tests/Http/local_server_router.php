@@ -36,7 +36,32 @@ header('Content-Type: application/json');
 if ($method === 'GET') {
 	$contextFile = getenv('ABSMARTLY_TEST_CONTEXT');
 	$context = $contextFile ? (string) file_get_contents($contextFile) : '';
-	echo $context !== '' ? $context : '{"experiments":[]}';
+	$context = $context !== '' ? $context : '{"experiments":[]}';
+
+	// Serves br, else gzip, when the request advertised it (with q > 0) and this PHP can encode it, as a CDN would.
+	$accepted = [];
+	foreach (explode(',', $headers['accept-encoding'] ?? '') as $part) {
+		$params = array_map('trim', explode(';', $part));
+		$q = 1.0;
+		foreach (array_slice($params, 1) as $param) {
+			if (stripos($param, 'q=') === 0) {
+				$q = (float) substr($param, 2);
+			}
+		}
+		if ($params[0] !== '') {
+			$accepted[strtolower($params[0])] = $q;
+		}
+	}
+	header('Vary: Accept-Encoding');
+	if (($accepted['br'] ?? 0) > 0 && function_exists('brotli_compress')) {
+		header('Content-Encoding: br');
+		$context = brotli_compress($context);
+	}
+	elseif (($accepted['gzip'] ?? 0) > 0) {
+		header('Content-Encoding: gzip');
+		$context = gzencode($context);
+	}
+	echo $context;
 } else {
 	echo '{}';
 }
