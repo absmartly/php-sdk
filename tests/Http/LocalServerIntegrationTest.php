@@ -266,4 +266,40 @@ class LocalServerIntegrationTest extends TestCase {
 		}
 		self::assertArrayNotHasKey('accept-encoding', $put['headers']);
 	}
+
+	/** The cURL handle HTTPClient holds, read so a test can tell whether it was replaced. */
+	private static function curlHandle(HTTPClient $client) {
+		$handle = new \ReflectionProperty(HTTPClient::class, 'curlHandle');
+		if (PHP_VERSION_ID < 80100) {
+			$handle->setAccessible(true);
+		}
+		return $handle->getValue($client);
+	}
+
+	/** Turning decoding off for a PUT keeps the handle (and so its open connections) on every PHP version. */
+	public function testCurlHTTPClientKeepsItsHandleBetweenAGetAndAPut(): void {
+		$client = new PlainHttpHTTPClient();
+		$url = "http://127.0.0.1:{$this->port}/context";
+
+		$client->get($url);
+		$handle = self::curlHandle($client);
+		$client->put($url, [], [], '{}');
+		self::assertSame($handle, self::curlHandle($client));
+		self::assertSame('{"experiments":[]}', $client->get($url)->content);
+		self::assertSame($handle, self::curlHandle($client));
+
+		$encodings = array_map(static fn($r) => $r['headers']['accept-encoding'] ?? null, $this->recordedRequests());
+		self::assertNotNull($encodings[0]);
+		self::assertSame([$encodings[0], null, $encodings[0]], $encodings);
+	}
+
+	/** A GET with the caller's own Accept-Encoding is sent with it, and its body is returned as served. */
+	public function testCurlHTTPClientLeavesACallersOwnAcceptEncodingAlone(): void {
+		$client = new PlainHttpHTTPClient();
+		$content = $client->get("http://127.0.0.1:{$this->port}/context", [], ['Accept-Encoding' => 'gzip'])->content;
+
+		self::assertSame("\x1f\x8b", substr($content, 0, 2));
+		self::assertSame('{"experiments":[]}', gzdecode($content));
+		self::assertSame('gzip', $this->recordedRequests()[0]['headers']['accept-encoding'] ?? null);
+	}
 }

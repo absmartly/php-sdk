@@ -10,6 +10,7 @@ use function curl_errno;
 use function curl_exec;
 use function curl_getinfo;
 use function curl_init;
+use function curl_reset;
 use function curl_setopt;
 use function curl_setopt_array;
 use function curl_strerror;
@@ -77,12 +78,14 @@ class HTTPClient implements HttpClientInterface {
 
 	private function setupRequest(string $url, array $query = [], array $headers = [], string $type = 'GET', ?string $data = null): void {
 		$decode = $type === 'GET' && !ContentCoding::hasHeader($headers, 'Accept-Encoding');
+		$this->curlInit();
 		if ($this->contentDecoding && !$decode && PHP_VERSION_ID < 80100) {
-			// Before PHP 8.1 a null CURLOPT_ENCODING is set as "", which keeps decoding on; only a new handle drops it.
-			$this->curlHandle = null;
+			// Before PHP 8.1 a null CURLOPT_ENCODING is set as "", which keeps decoding on; only a reset drops it.
+			// curl_reset() keeps the handle's open connections, so the next request can still reuse them.
+			curl_reset($this->curlHandle);
+			$this->setDefaultOptions();
 			$this->contentDecoding = false;
 		}
-		$this->curlInit();
 		$flatHeaders = [];
 		foreach ($headers as $header => $value) {
 			$flatHeaders[] = "$header: $value";
@@ -225,6 +228,10 @@ class HTTPClient implements HttpClientInterface {
 			throw new HttpClientError('Failed to initialize cURL. Is the curl extension loaded?');
 		}
 
+		$this->setDefaultOptions();
+	}
+
+	private function setDefaultOptions(): void {
 		// https://php.watch/articles/php-curl-security-hardening
 		curl_setopt_array($this->curlHandle, [
 			CURLOPT_RETURNTRANSFER => true,

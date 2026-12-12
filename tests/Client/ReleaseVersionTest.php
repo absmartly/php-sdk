@@ -42,7 +42,7 @@ class ReleaseVersionTest extends TestCase {
 	 * On release, add the new section's hash, which the failing test prints.
 	 */
 	private const RELEASED_SECTIONS = [
-		'1.3.1' => 'ef6e9e46615fb916ccd98cf04bcb97719a0aff1aaff2a9b63b7a601f766321da',
+		'1.3.1' => 'f17c92660f3cf1b162a689793b536ee534f38db7fdbfae7f7cfeb47ba73e297e',
 		'1.3.0' => 'ecf5fdda10d8eae0d051f52e2a1503741fa0dd980ebe6ef59a7b0eb275824dbe',
 		'1.2.0' => 'e7bbb0ce3f724c7c636ba36928a16eb20e30b78475733ea1c6e97b1f518debba',
 		'1.1.0' => '99de204d75f1213bb75af4ea8e1961604efe54a54da015006b68e571d29c60b2',

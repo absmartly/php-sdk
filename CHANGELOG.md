@@ -2,23 +2,22 @@
 
 ## 1.3.1
 
-### Fixed
-
-- **The context GET asks for a compressed response and decodes it**, as the other SDKs' HTTP clients do (cross-SDK
-  capabilities `contextFetchCompression` and `contextFetchBrotli`). Affects everyone using the built-in HTTP clients:
-  - `HTTPClient` (the default, cURL) now sets `CURLOPT_ENCODING` to `""` on GET, so it sends the `Accept-Encoding` of
-    every coding its libcurl decodes (gzip, plus br when libcurl is built with Brotli) and returns the decoded body.
-  - `ReactHttpClient` now sends `Accept-Encoding: gzip` on GET (`br, gzip` when the optional `brotli` extension,
-    https://github.com/kjdev/php-ext-brotli, is loaded) and decodes a gzip or br response. A body that does not
-    decode in the coding it is labelled with fails the request with an `HttpClientError`, as a cURL decoding error
-    does.
-
-  Responses without `Content-Encoding` keep working. A GET that passes its own `Accept-Encoding` header is sent with it
-  and its body returned undecoded, as before. PUT and POST (event publishing) are unchanged and advertise no coding.
-  No dependency is added; `ext-brotli` is only suggested. Custom `HttpClientInterface` implementations are not affected.
-
 ### Changed
 
+- **The context GET asks for a compressed response and decodes it**, as the other SDKs' HTTP clients do (cross-SDK
+  capabilities `contextFetchCompression` and `contextFetchBrotli`). This changes the GET request on the wire for
+  everyone using the built-in HTTP clients:
+  - `HTTPClient` (the default, cURL) now sets `CURLOPT_ENCODING` to `""` on GET, so libcurl sends an
+    `Accept-Encoding` listing every coding it was built to decode (for example `deflate, gzip, br, zstd` on a
+    current libcurl 8) and returns the decoded body.
+  - `ReactHttpClient` now sends `Accept-Encoding: gzip` on GET (`br, gzip` when the optional `brotli` extension,
+    https://github.com/kjdev/php-ext-brotli, is loaded) and decodes a gzip or br response. A body that does not
+    decode in a coding it advertised fails the request with an `HttpClientError`, as a cURL decoding error does.
+
+  Responses without `Content-Encoding` keep working. A GET that passes its own `Accept-Encoding` header is sent with it
+  and its body returned undecoded, as before. PUT and POST (event publishing) are unchanged and advertise no coding,
+  and the cURL handle and its connections are still reused between requests. No dependency is added; `ext-brotli` is
+  only suggested. Custom `HttpClientInterface` implementations are not affected.
 - `X-Agent` changes from `absmartly-php-sdk/1.3.0` to `absmartly-php-sdk/1.3.1` for all callers. Update exact-version
   agent filters in exports or dashboards if used.
 

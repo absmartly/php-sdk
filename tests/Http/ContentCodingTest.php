@@ -42,6 +42,8 @@ class ContentCodingTest extends TestCase {
 		self::assertSame($gzip, ContentCoding::decode($gzip, 'gzip', []));
 		self::assertSame('raw', ContentCoding::decode('raw', 'deflate', ['gzip']));
 		self::assertSame('raw', ContentCoding::decode('raw', 'zstd', ['br', 'gzip']));
+		// An unadvertised coding under an advertised one leaves the whole body as received.
+		self::assertSame($gzip, ContentCoding::decode($gzip, 'zstd, gzip', ['gzip']));
 	}
 
 	public function testABodyThatDoesNotDecodeThrows(): void {
@@ -55,6 +57,8 @@ class ContentCodingTest extends TestCase {
 			self::markTestSkipped('ext-brotli is not loaded');
 		}
 		self::assertSame(self::BODY, ContentCoding::decode(brotli_compress(self::BODY), 'br', ['br', 'gzip']));
+		// "br, gzip" means br was applied first, so gzip is undone first.
+		self::assertSame(self::BODY, ContentCoding::decode(gzencode(brotli_compress(self::BODY)), 'br, gzip', ['br', 'gzip']));
 	}
 
 	public function testHasHeaderIgnoresCase(): void {
