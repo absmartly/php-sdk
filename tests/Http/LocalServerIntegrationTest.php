@@ -304,10 +304,38 @@ class LocalServerIntegrationTest extends TestCase {
 		self::assertSame('gzip', $this->recordedRequests()[0]['headers']['accept-encoding'] ?? null);
 	}
 
-	/** On PHP < 8.1 turning decoding off resets the handle; the reset keeps the HTTPS-only hardening. */
+	private static function curlEncodingIsNullable(int $phpVersionId): bool {
+		$method = new \ReflectionMethod(HTTPClient::class, 'curlEncodingIsNullable');
+		if (PHP_VERSION_ID < 80100) {
+			$method->setAccessible(true);
+		}
+		return $method->invoke(null, $phpVersionId);
+	}
+
+	/** php-src takes a null CURLOPT_ENCODING as "off" only from 8.1.21 and 8.2.8 (ext/curl, nullable string options). */
+	public function testCurlEncodingIsNullableFromPhp8121And828(): void {
+		$versions = [70433 => false, 80030 => false, 80100 => false, 80120 => false, 80121 => true, 80134 => true,
+			80200 => false, 80207 => false, 80208 => true, 80300 => true, 80504 => true];
+		foreach ($versions as $version => $nullable) {
+			self::assertSame($nullable, self::curlEncodingIsNullable($version), (string) $version);
+		}
+	}
+
+	/** After a decoding GET, a GET with the caller's own Accept-Encoding gets the body as served, on every runtime. */
+	public function testCurlHTTPClientStopsDecodingForACallersOwnAcceptEncodingAfterADecodingGet(): void {
+		$client = new PlainHttpHTTPClient();
+		$url = "http://127.0.0.1:{$this->port}/context";
+
+		self::assertSame('{"experiments":[]}', $client->get($url)->content);
+		$content = $client->get($url, [], ['Accept-Encoding' => 'gzip'])->content;
+		self::assertSame("\x1f\x8b", substr($content, 0, 2));
+		self::assertSame('gzip', $this->recordedRequests()[1]['headers']['accept-encoding'] ?? null);
+	}
+
+	/** Before PHP 8.1.21/8.2.8 turning decoding off resets the handle; the reset keeps the HTTPS-only hardening. */
 	public function testCurlHTTPClientStillRefusesPlainHttpAfterTheResetForAPut(): void {
-		if (PHP_VERSION_ID >= 80100) {
-			self::markTestSkipped('the handle is only reset before PHP 8.1');
+		if (self::curlEncodingIsNullable(PHP_VERSION_ID)) {
+			self::markTestSkipped('the handle is only reset before PHP 8.1.21 and 8.2.8');
 		}
 		$client = new HTTPClient();
 		$url = "http://127.0.0.1:{$this->port}/context";

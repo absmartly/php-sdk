@@ -79,8 +79,9 @@ class HTTPClient implements HttpClientInterface {
 	private function setupRequest(string $url, array $query = [], array $headers = [], string $type = 'GET', ?string $data = null): void {
 		$decode = $type === 'GET' && !ContentCoding::hasHeader($headers, 'Accept-Encoding');
 		$this->curlInit();
-		if ($this->contentDecoding && !$decode && PHP_VERSION_ID < 80100) {
-			// Before PHP 8.1 a null CURLOPT_ENCODING is set as "", which keeps decoding on; only a reset drops it.
+		if ($this->contentDecoding && !$decode && !self::curlEncodingIsNullable()) {
+			// Before PHP 8.1.21 and 8.2.8 a null CURLOPT_ENCODING is set as "", which keeps decoding on; only a reset
+			// drops it.
 			// curl_reset() keeps the handle's open connections, so the next request can still reuse them.
 			curl_reset($this->curlHandle);
 			$this->setDefaultOptions();
@@ -229,6 +230,11 @@ class HTTPClient implements HttpClientInterface {
 		}
 
 		$this->setDefaultOptions();
+	}
+
+	/** Whether curl_setopt() takes a null CURLOPT_ENCODING as "off" (PHP 8.1.21+ and 8.2.8+). */
+	private static function curlEncodingIsNullable(int $phpVersionId = PHP_VERSION_ID): bool {
+		return $phpVersionId >= 80208 || ($phpVersionId >= 80121 && $phpVersionId < 80200);
 	}
 
 	private function setDefaultOptions(): void {

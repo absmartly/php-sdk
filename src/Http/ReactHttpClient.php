@@ -5,6 +5,7 @@ namespace ABSmartly\SDK\Http;
 use ABSmartly\SDK\Exception\HttpClientError;
 use React\EventLoop\Loop;
 use React\Http\Browser;
+use React\Http\Message\Response as ReactResponse;
 use React\Http\Message\ResponseException;
 use React\Promise\Promise;
 use React\Promise\PromiseInterface;
@@ -52,7 +53,45 @@ class ReactHttpClient implements AsyncHttpClientInterface {
 		return $this->withRetries(fn(?float $timeoutSeconds) => $this->browser
 			->withTimeout($timeoutSeconds ?? false)
 			->get($url, $headers)
-			->then(fn($response) => $this->toResponse($response, $codings)));
+			->then(
+				fn($response) => $this->toResponse($response, $codings),
+				fn(\Throwable $error) => self::rethrowDecoded($error, $codings)
+			));
+	}
+
+	/**
+	 * Rethrows $error. A ResponseException (an HTTP error status the Browser rejected) is rethrown as an equal one,
+	 * with the same message and code, whose response body is decoded from an advertised coding when it decodes.
+	 *
+	 * @param string[] $codings
+	 * @return never
+	 */
+	private static function rethrowDecoded(\Throwable $error, array $codings) {
+		if (!$codings || !$error instanceof ResponseException) {
+			throw $error;
+		}
+		$response = $error->getResponse();
+		$body = (string) $response->getBody();
+		try {
+			$decoded = ContentCoding::decode($body, $response->getHeaderLine('Content-Encoding'), $codings);
+		} catch (HttpClientError $e) {
+			throw $error;
+		}
+		if ($decoded === $body) {
+			throw $error;
+		}
+		throw new ResponseException(
+			new ReactResponse(
+				$response->getStatusCode(),
+				$response->withoutHeader('Content-Encoding')->withoutHeader('Content-Length')->getHeaders(),
+				$decoded,
+				$response->getProtocolVersion(),
+				$response->getReasonPhrase()
+			),
+			$error->getMessage(),
+			$error->getCode(),
+			$error
+		);
 	}
 
 	public function putAsync(string $url, array $query = [], array $headers = [], string $body = ''): PromiseInterface {

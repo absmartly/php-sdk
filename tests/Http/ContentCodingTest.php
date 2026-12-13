@@ -24,6 +24,7 @@ class ContentCodingTest extends TestCase {
 		self::assertSame(self::BODY, ContentCoding::decode(self::BODY, '', ['gzip']));
 		self::assertSame(self::BODY, ContentCoding::decode(self::BODY, 'identity', ['gzip']));
 		self::assertSame('', ContentCoding::decode('', '', ['gzip']));
+		self::assertSame('', ContentCoding::decode('', 'gzip', ['gzip']));
 	}
 
 	public function testDecodesGzipCaseInsensitivelyAndItsAlias(): void {

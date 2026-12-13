@@ -47,13 +47,17 @@ final class ContentCoding {
 
 	/**
 	 * Decodes a body served with $contentEncoding (a Content-Encoding value such as "gzip"; several codings are undone
-	 * last first). A body with no coding, only "identity", or a coding that was not advertised is returned unchanged,
+	 * last first). An empty body, a body with no coding, only "identity", or a coding that was not advertised is returned unchanged,
 	 * as before the SDK decoded responses.
 	 *
 	 * @param string[] $codings The codings that were advertised, as from supported().
 	 * @throws HttpClientError When a body in an advertised coding does not decode.
 	 */
 	public static function decode(string $body, string $contentEncoding, array $codings): string {
+		// An empty body (a 204, a 304, ...) has nothing to decode, as libcurl also treats it.
+		if ($body === '') {
+			return $body;
+		}
 		$original = $body;
 		foreach (array_reverse(explode(',', $contentEncoding)) as $coding) {
 			$coding = strtolower(trim($coding));

@@ -8,7 +8,9 @@ use ABSmartly\SDK\Http\ReactHttpClient;
 use PHPUnit\Framework\TestCase;
 use React\Http\Browser;
 use React\Http\Message\Response as ReactResponse;
+use React\Http\Message\ResponseException;
 
+use function React\Promise\reject;
 use function React\Promise\resolve;
 
 class ReactHttpClientContentCodingTest extends TestCase {
@@ -96,6 +98,71 @@ class ReactHttpClientContentCodingTest extends TestCase {
 
 			self::assertSame($gzip, $client->$method('http://x', [], ['X-Agent' => 'a'], '{}')->content);
 			self::assertSame(['X-Agent' => 'a'], $headers);
+		}
+	}
+
+	/** A Browser whose get() rejects as the default Browser does for an error status. */
+	private function rejectingBrowser(ReactResponse $response): Browser {
+		$browser = $this->createMock(Browser::class);
+		$browser->method('withTimeout')->willReturnSelf();
+		$browser->expects(self::once())->method('get')->willReturn(reject(new ResponseException($response)));
+		return $browser;
+	}
+
+	public function testARejectedGzipErrorResponseIsDecodedAndKeepsItsType(): void {
+		$client = new ReactHttpClient($this->rejectingBrowser(new ReactResponse(404, ['Content-Encoding' => 'gzip'], gzencode('not found'), '1.1', 'Not Found')));
+
+		try {
+			$client->get('http://x');
+			self::fail('expected a ResponseException');
+		} catch (ResponseException $e) {
+			self::assertSame('HTTP status code 404 (Not Found)', $e->getMessage());
+			self::assertSame(404, $e->getCode());
+			self::assertSame('not found', (string) $e->getResponse()->getBody());
+			self::assertSame('', $e->getResponse()->getHeaderLine('Content-Encoding'));
+			self::assertSame('Not Found', $e->getResponse()->getReasonPhrase());
+		}
+	}
+
+	public function testARejectedErrorResponseThatIsNotEncodedIsRethrownAsIs(): void {
+		$error = new ResponseException(new ReactResponse(404, [], 'not found'));
+		$browser = $this->createMock(Browser::class);
+		$browser->method('withTimeout')->willReturnSelf();
+		$browser->method('get')->willReturn(reject($error));
+
+		try {
+			(new ReactHttpClient($browser))->get('http://x');
+			self::fail('expected a ResponseException');
+		} catch (ResponseException $e) {
+			self::assertSame($error, $e);
+		}
+	}
+
+	public function testARejectedGzip503IsStillRetried(): void {
+		$browser = $this->createMock(Browser::class);
+		$browser->method('withTimeout')->willReturnSelf();
+		$browser->expects(self::exactly(2))->method('get')->willReturnOnConsecutiveCalls(
+			reject(new ResponseException(new ReactResponse(503, ['Content-Encoding' => 'gzip'], gzencode('down')))),
+			resolve(new ReactResponse(200, ['Content-Encoding' => 'gzip'], gzencode(self::BODY)))
+		);
+		$client = new ReactHttpClient($browser);
+		$client->retries = 1;
+
+		$result = null;
+		$client->getAsync('http://x')->then(function($r) use (&$result) { $result = $r; });
+		\React\EventLoop\Loop::run();
+
+		self::assertSame(self::BODY, $result->content);
+	}
+
+	/** 204 and 304 carry no body, whatever their Content-Encoding says. */
+	public function testAnEmptyGzipLabelledResponseIsNotAnError(): void {
+		foreach ([204, 304] as $status) {
+			$client = new ReactHttpClient($this->browser('get', new ReactResponse($status, ['Content-Encoding' => 'gzip'], ''), $headers));
+			$response = $client->get('http://x');
+
+			self::assertSame($status, $response->status);
+			self::assertSame('', $response->content);
 		}
 	}
 }
