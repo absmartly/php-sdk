@@ -187,6 +187,8 @@ class HTTPClientRetryTest extends TestCase {
 			'retried over HTTP/2' => [['HTTP/2 503', 'content-encoding: gzip', '', 'HTTP/2 200', ''], ''],
 			'after a 100 Continue' => [['HTTP/1.1 100 Continue', 'Content-Encoding: br', '', 'HTTP/1.1 200 OK', 'Content-Encoding: gzip', ''], 'gzip'],
 			'not a Content-Encoding' => [['HTTP/1.1 200 OK', 'X-Content-Encoding: br', ''], ''],
+			'no space after the colon' => [['HTTP/1.1 200 OK', 'Content-Encoding:gzip', ''], 'gzip'],
+			'a longer header name' => [['HTTP/1.1 200 OK', 'Content-Encoding-Extra: br', ''], ''],
 		];
 	}
 }
