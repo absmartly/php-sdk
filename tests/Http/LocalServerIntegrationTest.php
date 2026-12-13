@@ -421,8 +421,10 @@ class LocalServerIntegrationTest extends TestCase {
 
 	/** @dataProvider rejectedErrorBodies */
 	public function testReactHttpClientLeavesARejectedErrorBodyReadable(string $case, string $expectedBody): void {
+		$client = new ReactHttpClient();
+		$client->retries = 0;
 		try {
-			(new ReactHttpClient())->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip' => $case]);
+			$client->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip' => $case]);
 			self::fail('expected a ResponseException');
 		} catch (\React\Http\Message\ResponseException $e) {
 			self::assertSame($expectedBody, $e->getResponse()->getBody()->getContents());
@@ -431,8 +433,10 @@ class LocalServerIntegrationTest extends TestCase {
 
 	/** The decoded replacement keeps the original exception, whose body is still readable as received. */
 	public function testReactHttpClientLeavesTheOriginalOfADecodedErrorReadable(): void {
+		$client = new ReactHttpClient();
+		$client->retries = 0;
 		try {
-			(new ReactHttpClient())->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip' => 'error-gzip']);
+			$client->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip' => 'error-gzip']);
 			self::fail('expected a ResponseException');
 		} catch (\React\Http\Message\ResponseException $e) {
 			self::assertSame(gzencode('server error'), $e->getPrevious()->getResponse()->getBody()->getContents());

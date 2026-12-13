@@ -22,7 +22,6 @@ use function substr;
 use function trim;
 
 use const ZLIB_ENCODING_GZIP;
-use const ZLIB_FINISH;
 use const ZLIB_NO_FLUSH;
 use const ZLIB_STREAM_END;
 
@@ -104,13 +103,12 @@ final class ContentCoding {
 		$length = strlen($body);
 		$offset = 0;
 		do {
-			// Each member is inflated from slices of at most GZIP_SLICE bytes, never a copy of the whole rest.
 			$context = inflate_init(ZLIB_ENCODING_GZIP);
 			$start = $offset;
 			do {
 				$slice = substr($body, $offset, self::GZIP_SLICE);
 				$offset += strlen($slice);
-				$member = @inflate_add($context, $slice, $offset >= $length ? ZLIB_FINISH : ZLIB_NO_FLUSH);
+				$member = @inflate_add($context, $slice, ZLIB_NO_FLUSH);
 				if ($member === false) {
 					return false;
 				}

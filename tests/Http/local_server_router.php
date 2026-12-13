@@ -47,7 +47,6 @@ if ($method === 'GET' && $gzipTest === 'error-plain') {
 	return;
 }
 if ($method === 'GET' && $gzipTest === 'error-quotes-503') {
-	// A gzip 404 whose body reads like a retryable error message.
 	http_response_code(404);
 	header('Content-Encoding: gzip');
 	echo gzencode('HTTP Client returned an HTTP error 503: upstream');
@@ -65,11 +64,16 @@ if ($method === 'GET' && $gzipTest === 'error-gzip') {
 	echo gzencode('server error');
 	return;
 }
-if ($method === 'GET' && $gzipTest === 'retry' && $requestCount === 1) {
-	// The first attempt is a gzip 503; the retry gets the plain context below.
-	http_response_code(503);
-	header('Content-Encoding: gzip');
-	echo gzencode('unavailable');
+if ($method === 'GET' && $gzipTest === 'retry') {
+	// A gzip 503, then an unencoded 200: each attempt has its own coding.
+	if ($requestCount === 1) {
+		http_response_code(503);
+		header('Content-Encoding: gzip');
+		echo gzencode('unavailable');
+	}
+	else {
+		echo '{"experiments":[]}';
+	}
 	return;
 }
 if ($method === 'GET' && $gzipTest === 'lowercase') {
@@ -90,7 +94,7 @@ if ($method === 'GET') {
 	$context = $contextFile ? (string) file_get_contents($contextFile) : '';
 	$context = $context !== '' ? $context : '{"experiments":[]}';
 
-	// Serves br, else gzip, when the request advertised it (with q > 0) and this PHP can encode it, as a CDN would.
+	// As a CDN would: br, else gzip, when advertised with q > 0 and this PHP can encode it.
 	$accepted = [];
 	foreach (explode(',', $headers['accept-encoding'] ?? '') as $part) {
 		$params = array_map('trim', explode(';', $part));
@@ -105,7 +109,6 @@ if ($method === 'GET') {
 		}
 	}
 	header('Vary: Accept-Encoding');
-	// X-Test-Gzip forces gzip over br for its test cases.
 	if (($accepted['br'] ?? 0) > 0 && function_exists('brotli_compress') && $gzipTest === '') {
 		header('Content-Encoding: br');
 		$context = brotli_compress($context);
