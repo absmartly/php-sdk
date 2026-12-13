@@ -50,7 +50,13 @@ if ($method === 'GET' && $gzipTest === 'error-quotes-503') {
 	// A gzip 404 whose body reads like a retryable error message.
 	http_response_code(404);
 	header('Content-Encoding: gzip');
-	echo gzencode('HTTP error 503 upstream');
+	echo gzencode('HTTP Client returned an HTTP error 503: upstream');
+	return;
+}
+if ($method === 'PUT' && $gzipTest === 'put-gzip') {
+	// An unrequested coding on a publish response.
+	header('Content-Encoding: gzip');
+	echo gzencode('{}');
 	return;
 }
 if ($method === 'GET' && $gzipTest === 'error-gzip') {

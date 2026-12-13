@@ -84,10 +84,10 @@ class ReactHttpClient implements AsyncHttpClientInterface {
 		} catch (HttpClientError $e) {
 			$decoded = $body;
 		}
+		if ($position !== null) {
+			$stream->seek($position);
+		}
 		if ($decoded === $body) {
-			if ($position !== null) {
-				$stream->seek($position);
-			}
 			throw $error;
 		}
 		throw new ResponseException(

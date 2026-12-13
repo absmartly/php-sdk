@@ -27,6 +27,8 @@
 
 ### Fixed
 
+- `ReactHttpClient` decides whether to retry an HTTP error from its status only. It retried a 4xx whose response
+  body quoted a retryable status (such as "HTTP error 503").
 - On PHP 7.4, `HTTPClient::close()` no longer leaves a closed cURL handle behind: a request after `close()` opens a new
   one, and the destructor no longer warns `curl_close(): supplied resource is not a valid cURL handle resource`.
 

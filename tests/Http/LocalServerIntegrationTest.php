@@ -429,6 +429,33 @@ class LocalServerIntegrationTest extends TestCase {
 		}
 	}
 
+	/** The decoded replacement keeps the original exception, whose body is still readable as received. */
+	public function testReactHttpClientLeavesTheOriginalOfADecodedErrorReadable(): void {
+		try {
+			(new ReactHttpClient())->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip' => 'error-gzip']);
+			self::fail('expected a ResponseException');
+		} catch (\React\Http\Message\ResponseException $e) {
+			self::assertSame(gzencode('server error'), $e->getPrevious()->getResponse()->getBody()->getContents());
+		}
+	}
+
+	/** With error responses resolved rather than rejected, a 503 is still retried by its status. */
+	public function testReactHttpClientRetriesAResolved503(): void {
+		$client = new ReactHttpClient((new \React\Http\Browser())->withRejectErrorResponse(false));
+		$client->retries = 1;
+		$response = $client->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip' => 'retry']);
+
+		self::assertSame('{"experiments":[]}', $response->content);
+		self::assertCount(2, $this->recordedRequests());
+	}
+
+	/** A PUT does not decode its response, even one labelled with a coding. */
+	public function testCurlHTTPClientReturnsAPutResponseAsReceived(): void {
+		$content = (new PlainHttpHTTPClient())->put("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip' => 'put-gzip'], '{}')->content;
+
+		self::assertSame(gzencode('{}'), $content);
+	}
+
 	public static function rejectedErrorBodies(): array {
 		return [
 			'not encoded' => ['error-plain', 'not found'],
@@ -445,7 +472,7 @@ class LocalServerIntegrationTest extends TestCase {
 			$client->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip' => 'error-quotes-503']);
 			self::fail('expected an HttpClientError');
 		} catch (HttpClientError $e) {
-			self::assertSame('HTTP Client returned an HTTP error 404: Response Body: HTTP error 503 upstream', $e->getMessage());
+			self::assertSame('HTTP Client returned an HTTP error 404: Response Body: HTTP Client returned an HTTP error 503: upstream', $e->getMessage());
 		}
 		self::assertCount(1, $this->recordedRequests());
 	}
