@@ -121,6 +121,8 @@ class ReactHttpClientContentCodingTest extends TestCase {
 			self::assertSame('not found', (string) $e->getResponse()->getBody());
 			self::assertSame('', $e->getResponse()->getHeaderLine('Content-Encoding'));
 			self::assertSame('Not Found', $e->getResponse()->getReasonPhrase());
+			self::assertInstanceOf(ResponseException::class, $e->getPrevious());
+			self::assertSame(gzencode('not found'), (string) $e->getPrevious()->getResponse()->getBody());
 		}
 	}
 
