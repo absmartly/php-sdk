@@ -53,15 +53,19 @@ if ($method === 'GET') {
 		}
 	}
 	header('Vary: Accept-Encoding');
-	$gzipMembers = ($headers['x-test-gzip-members'] ?? '') === '2';
-	if (($accepted['br'] ?? 0) > 0 && function_exists('brotli_compress') && !$gzipMembers) {
+	// X-Test-Gzip: members splits the body into two gzip members, which RFC 1952 allows; X-Test-Gzip: incomplete
+	// sends a correctly framed body whose single gzip member is cut before its end. Both force gzip over br.
+	$gzipTest = $headers['x-test-gzip'] ?? '';
+	if (($accepted['br'] ?? 0) > 0 && function_exists('brotli_compress') && $gzipTest === '') {
 		header('Content-Encoding: br');
 		$context = brotli_compress($context);
 	}
 	elseif (($accepted['gzip'] ?? 0) > 0) {
 		header('Content-Encoding: gzip');
-		// X-Test-Gzip-Members: 2 splits the body into two gzip members, which RFC 1952 allows.
-		if ($gzipMembers) {
+		if ($gzipTest === 'incomplete') {
+			$context = deflate_add(deflate_init(ZLIB_ENCODING_GZIP), substr($context, 0, 10), ZLIB_SYNC_FLUSH);
+		}
+		elseif ($gzipTest === 'members') {
 			$half = intdiv(strlen($context), 2);
 			$context = gzencode(substr($context, 0, $half)) . gzencode(substr($context, $half));
 		}

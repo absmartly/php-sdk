@@ -16,7 +16,6 @@ use function inflate_get_status;
 use function inflate_init;
 use function sprintf;
 use function strcasecmp;
-use function strncmp;
 use function strtolower;
 use function substr;
 use function trim;
@@ -26,7 +25,7 @@ use const ZLIB_FINISH;
 use const ZLIB_STREAM_END;
 
 /**
- * Response content codings for ReactHttpClient's GET: which codings this PHP can decode, and decoding a body served
+ * Response content codings for the built-in clients' GET: which codings this PHP can decode, and decoding a body served
  * with them. gzip needs ext-zlib and br needs ext-brotli (https://github.com/kjdev/php-ext-brotli); neither is
  * required, so a coding is only advertised when its decoder is loaded.
  *
@@ -49,9 +48,9 @@ final class ContentCoding {
 		return $codings;
 	}
 
-	/** The Accept-Encoding value for $codings, or null when there are none. */
-	public static function acceptEncoding(array $codings): ?string {
-		return $codings ? implode(', ', $codings) : null;
+	/** The Accept-Encoding value for $codings. */
+	public static function acceptEncoding(array $codings): string {
+		return implode(', ', $codings);
 	}
 
 	/**
@@ -63,7 +62,7 @@ final class ContentCoding {
 	 * @throws HttpClientError When a body in an advertised coding does not decode.
 	 */
 	public static function decode(string $body, string $contentEncoding, array $codings): string {
-		// A 204 or 304 may be labelled with a coding but has no body; libcurl returns it as empty too.
+		// A 204 or 304 may be labelled with a coding but has no body.
 		if ($body === '') {
 			return $body;
 		}
@@ -98,15 +97,16 @@ final class ContentCoding {
 	 */
 	private static function gunzip(string $body) {
 		$decoded = '';
+		$offset = 0;
 		do {
 			$context = inflate_init(ZLIB_ENCODING_GZIP);
-			$member = @inflate_add($context, $body, ZLIB_FINISH);
+			$member = @inflate_add($context, $offset === 0 ? $body : substr($body, $offset), ZLIB_FINISH);
 			if ($member === false || inflate_get_status($context) !== ZLIB_STREAM_END) {
 				return false;
 			}
 			$decoded .= $member;
-			$body = (string) substr($body, inflate_get_read_len($context));
-		} while (strncmp($body, "\x1f\x8b", 2) === 0);
+			$offset += inflate_get_read_len($context);
+		} while (substr($body, $offset, 2) === "\x1f\x8b");
 
 		return $decoded;
 	}

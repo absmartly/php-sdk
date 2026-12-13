@@ -10,7 +10,6 @@ use function curl_errno;
 use function curl_exec;
 use function curl_getinfo;
 use function curl_init;
-use function curl_reset;
 use function curl_setopt;
 use function curl_setopt_array;
 use function curl_strerror;
@@ -21,7 +20,12 @@ use function max;
 use function rtrim;
 use function min;
 use function sprintf;
+use function stripos;
+use function strlen;
+use function strncmp;
 use function strpos;
+use function substr;
+use function trim;
 use function usleep;
 
 use const CURL_SSLVERSION_TLSv1_2;
@@ -31,7 +35,7 @@ use const CURLINFO_EFFECTIVE_URL;
 use const CURLINFO_HTTP_CODE;
 use const CURLOPT_CONNECTTIMEOUT_MS;
 use const CURLOPT_CUSTOMREQUEST;
-use const CURLOPT_ENCODING;
+use const CURLOPT_HEADERFUNCTION;
 use const CURLOPT_HTTPHEADER;
 use const CURLOPT_MAXREDIRS;
 use const CURLOPT_POSTFIELDS;
@@ -68,8 +72,10 @@ class HTTPClient implements HttpClientInterface {
 	 */
 	public int $totalTimeout = 0;
 
-	/** Whether the handle's last request enabled response decoding (CURLOPT_ENCODING). */
-	private bool $contentDecoding = false;
+	/** @var string[] The content codings the current request advertised; its response is decoded from them. */
+	private array $codings = [];
+	/** The current response's Content-Encoding, read by the handle's header callback. */
+	private \stdClass $responseHeaders;
 
 	private const RETRY_BASE_DELAY_MS = 50;
 	private const RETRY_MAX_DELAY_MS = 1000;
@@ -77,21 +83,12 @@ class HTTPClient implements HttpClientInterface {
 	private const RETRY_MAX_SHIFT = 5;
 
 	private function setupRequest(string $url, array $query = [], array $headers = [], string $type = 'GET', ?string $data = null): void {
-		$decode = $type === 'GET' && !ContentCoding::hasHeader($headers, 'Accept-Encoding');
 		$this->curlInit();
-		// A GET advertises every content coding the linked libcurl decodes (gzip, br when built with brotli, ...) and gets
-		// the response decoded. PUT, POST and a GET with the caller's own Accept-Encoding are sent with none.
-		if ($decode !== $this->contentDecoding) {
-			if ($decode) {
-				curl_setopt($this->curlHandle, CURLOPT_ENCODING, '');
-			}
-			else {
-				// Some PHP releases set a null CURLOPT_ENCODING as "", which keeps decoding on, so reset the handle
-				// instead. curl_reset() keeps its open connections for reuse.
-				curl_reset($this->curlHandle);
-				$this->setDefaultOptions();
-			}
-			$this->contentDecoding = $decode;
+		// The SDK decodes the body itself rather than through CURLOPT_ENCODING: libcurl returns the decoded part of a
+		// truncated gzip body without an error.
+		$this->codings = $type === 'GET' && !ContentCoding::hasHeader($headers, 'Accept-Encoding') ? ContentCoding::supported() : [];
+		if ($this->codings) {
+			$headers['Accept-Encoding'] = ContentCoding::acceptEncoding($this->codings);
 		}
 		$flatHeaders = [];
 		foreach ($headers as $header => $value) {
@@ -114,6 +111,7 @@ class HTTPClient implements HttpClientInterface {
 		curl_setopt($this->curlHandle, CURLOPT_HTTPHEADER, $flatHeaders);
 		curl_setopt($this->curlHandle, CURLOPT_CUSTOMREQUEST, $type);
 		curl_setopt($this->curlHandle, CURLOPT_POSTFIELDS, $data);
+		$this->responseHeaders->contentEncoding = '';
 	}
 
 	/**
@@ -148,13 +146,30 @@ class HTTPClient implements HttpClientInterface {
 			++$attempt;
 		}
 
-		$this->throwOnError($returnedResponse === false ? null : $returnedResponse);
+		$status = (int) curl_getinfo($this->curlHandle, CURLINFO_HTTP_CODE);
+		$body = $returnedResponse === false ? null : $this->decodedBody($returnedResponse, $status);
+		$this->throwOnError($body);
 
 		$response = new Response();
-		$response->content = (string) $returnedResponse;
-		$response->status = (int) curl_getinfo($this->curlHandle, CURLINFO_HTTP_CODE);
+		$response->content = (string) $body;
+		$response->status = $status;
 
 		return $response;
+	}
+
+	/** A body in a coding the request advertised, decoded; an error response that does not decode is kept as received. */
+	private function decodedBody(string $body, int $status): string {
+		if (!$this->codings) {
+			return $body;
+		}
+		try {
+			return ContentCoding::decode($body, $this->responseHeaders->contentEncoding, $this->codings);
+		} catch (HttpClientError $e) {
+			if ($status < 400) {
+				throw $e;
+			}
+			return $body;
+		}
 	}
 
 	public function get(string $url, array $query = [], array $headers = []): Response {
@@ -229,10 +244,6 @@ class HTTPClient implements HttpClientInterface {
 			throw new HttpClientError('Failed to initialize cURL. Is the curl extension loaded?');
 		}
 
-		$this->setDefaultOptions();
-	}
-
-	private function setDefaultOptions(): void {
 		// https://php.watch/articles/php-curl-security-hardening
 		curl_setopt_array($this->curlHandle, [
 			CURLOPT_RETURNTRANSFER => true,
@@ -243,6 +254,22 @@ class HTTPClient implements HttpClientInterface {
 			CURLOPT_SSL_VERIFYPEER => true,
 			CURLOPT_SSLVERSION => CURL_SSLVERSION_TLSv1_2,
 		]);
+
+		// The callback writes to its own object, not $this, so the handle does not keep the client alive.
+		$this->responseHeaders = new \stdClass();
+		$this->responseHeaders->contentEncoding = '';
+		$responseHeaders = $this->responseHeaders;
+		curl_setopt($this->curlHandle, CURLOPT_HEADERFUNCTION, static function($handle, string $line) use ($responseHeaders): int {
+			if (strncmp($line, 'HTTP/', 5) === 0) {
+				// A 1xx response comes before the final one, whose coding is the one that counts.
+				$responseHeaders->contentEncoding = '';
+			}
+			elseif (stripos($line, 'content-encoding:') === 0) {
+				$coding = trim(substr($line, 17));
+				$responseHeaders->contentEncoding .= ($responseHeaders->contentEncoding === '' ? '' : ', ') . $coding;
+			}
+			return strlen($line);
+		});
 	}
 
 	public function close(): void {
@@ -250,7 +277,6 @@ class HTTPClient implements HttpClientInterface {
 		if (isset($this->curlHandle) && PHP_VERSION_ID < 80000) {
 			curl_close($this->curlHandle);
 			$this->curlHandle = null;
-			$this->contentDecoding = false;
 		}
 	}
 

@@ -33,21 +33,24 @@ class HTTPClientConnectionReuseTest extends TestCase {
 	}
 
 	/**
-	 * Decoding off after on (a PUT, a POST, a GET with the caller's own Accept-Encoding) sends no added
-	 * Accept-Encoding, returns the body as served, and keeps using the same connection.
+	 * Each request that does not decode (a PUT, a POST, a GET with the caller's own Accept-Encoding) follows a
+	 * decoding GET directly, adds no Accept-Encoding, returns the body as served, and keeps using the connection.
 	 */
-	public function testTurningDecodingOffKeepsTheConnectionAndSendsNoAcceptEncoding(): void {
+	public function testEveryRequestAfterADecodingGetKeepsTheConnection(): void {
 		$client = new PlainHttpHTTPClient();
-
-		$first = $client->get($this->url)->content;
-		[$connection, $advertised] = explode(' ', $first, 2);
+		[$connection, $advertised] = explode(' ', $client->get($this->url)->content, 2);
 		self::assertStringContainsString('gzip', $advertised);
 
-		self::assertSame("$connection -", $client->put($this->url, [], [], '{}')->content);
-		self::assertSame("$connection -", $client->post($this->url, [], [], '{}')->content);
-		$raw = $client->get($this->url, [], ['Accept-Encoding' => 'gzip'])->content;
-		self::assertSame("\x1f\x8b", substr($raw, 0, 2));
-		self::assertSame("$connection gzip", gzdecode($raw));
-		self::assertSame($first, $client->get($this->url)->content);
+		$requests = [
+			'PUT' => fn() => $client->put($this->url, [], [], '{}')->content,
+			'POST' => fn() => $client->post($this->url, [], [], '{}')->content,
+			'GET with its own Accept-Encoding' => fn() => gzdecode($client->get($this->url, [], ['Accept-Encoding' => 'gzip'])->content),
+		];
+		foreach ($requests as $name => $request) {
+			self::assertSame("$connection $advertised", $client->get($this->url)->content, "decoding GET before the $name");
+			$expected = $name === 'GET with its own Accept-Encoding' ? "$connection gzip" : "$connection -";
+			self::assertSame($expected, $request(), $name);
+		}
+		self::assertSame("$connection $advertised", $client->get($this->url)->content);
 	}
 }

@@ -17,7 +17,6 @@ class ContentCodingTest extends TestCase {
 		$expected = function_exists('brotli_uncompress') ? ['br', 'gzip'] : ['gzip'];
 		self::assertSame($expected, ContentCoding::supported());
 		self::assertSame(function_exists('brotli_uncompress') ? 'br, gzip' : 'gzip', ContentCoding::acceptEncoding(ContentCoding::supported()));
-		self::assertNull(ContentCoding::acceptEncoding([]));
 	}
 
 	public function testABodyWithoutACodingIsReturnedUnchanged(): void {

@@ -102,12 +102,12 @@ $sdk = new SDK($config);
 
 The async HTTP client uses ReactPHP promises and allows for non-blocking I/O operations.
 
-**Compressed context responses.** Both HTTP clients ask for a compressed context and decode it. `HTTPClient` sends
-the `Accept-Encoding` of every coding its libcurl decodes (gzip, and br when libcurl is built with Brotli, as most
-distributions' are). `ReactHttpClient` sends `gzip` (ext-zlib), and `br` too when the optional
-[`brotli` extension](https://github.com/kjdev/php-ext-brotli) is loaded. Responses without a `Content-Encoding` work as
-before, and a request that sets its own `Accept-Encoding` header is sent and returned as is. Event publishing (PUT) is
-not compressed.
+**Compressed context responses.** Both HTTP clients ask for a compressed context and decode it: they send
+`Accept-Encoding: gzip` (ext-zlib), and `br, gzip` when the optional
+[`brotli` extension](https://github.com/kjdev/php-ext-brotli) is loaded. A response that does not decode, including a
+truncated one, fails the request. Responses without a `Content-Encoding` work as before, and a request that sets its
+own `Accept-Encoding` header (or, for `ReactHttpClient`, a `Browser` that sets one with `withHeader()`) is sent and
+returned as is. Event publishing (PUT) is not compressed.
 
 **SDK Options**
 

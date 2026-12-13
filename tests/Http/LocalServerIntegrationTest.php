@@ -249,13 +249,8 @@ class LocalServerIntegrationTest extends TestCase {
 	public function testCurlHTTPClientFetchesTheContextCompressed(): void {
 		[$gets, $put] = $this->contextOverHttp(new PlainHttpHTTPClient());
 
-		foreach ($gets as $get) {
-			$codings = array_map('trim', explode(',', $get['headers']['accept-encoding'] ?? ''));
-			self::assertContains('gzip', $codings);
-			if (curl_version()['features'] & CURL_VERSION_BROTLI) {
-				self::assertContains('br', $codings);
-			}
-		}
+		$expected = function_exists('brotli_uncompress') ? 'br, gzip' : 'gzip';
+		self::assertSame([$expected, $expected], array_map(static fn($r) => $r['headers']['accept-encoding'] ?? null, $gets));
 		self::assertArrayNotHasKey('accept-encoding', $put['headers']);
 	}
 
@@ -268,7 +263,7 @@ class LocalServerIntegrationTest extends TestCase {
 		return $handle->getValue($client);
 	}
 
-	/** Turning decoding off for a PUT keeps the handle (and so its open connections) on every PHP version. */
+	/** A PUT after a decoding GET keeps the handle, and so its open connections. */
 	public function testCurlHTTPClientKeepsItsHandleBetweenAGetAndAPut(): void {
 		$client = new PlainHttpHTTPClient();
 		$url = "http://127.0.0.1:{$this->port}/context";
@@ -306,8 +301,8 @@ class LocalServerIntegrationTest extends TestCase {
 		self::assertSame('gzip', $this->recordedRequests()[1]['headers']['accept-encoding'] ?? null);
 	}
 
-	/** Turning decoding off resets the handle; the reset keeps the HTTPS-only hardening. */
-	public function testCurlHTTPClientStillRefusesPlainHttpAfterTheResetForAPut(): void {
+	/** A PUT after a decoding GET still refuses plain HTTP. */
+	public function testCurlHTTPClientStillRefusesPlainHttpForAPutAfterAGet(): void {
 		$client = new HTTPClient();
 		$url = "http://127.0.0.1:{$this->port}/context";
 		try {
@@ -358,14 +353,28 @@ class LocalServerIntegrationTest extends TestCase {
 	/** A gzip body of several members (RFC 1952 section 2.2) is decoded whole, not cut after the first. */
 	public function testReactHttpClientDecodesAMultiMemberGzipBodyWhole(): void {
 		$client = new ReactHttpClient();
-		$content = $client->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip-Members' => '2'])->content;
+		$content = $client->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip' => 'members'])->content;
 
 		self::assertSame('{"experiments":[]}', $content);
 	}
 
-	/** libcurl does not decode past the first gzip member; it fails the request instead of returning part of it. */
-	public function testCurlHTTPClientFailsAMultiMemberGzipBodyRatherThanTruncatingIt(): void {
-		$this->expectException(HttpClientError::class);
-		(new PlainHttpHTTPClient())->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip-Members' => '2']);
+	public function testCurlHTTPClientDecodesAMultiMemberGzipBodyWhole(): void {
+		$client = new PlainHttpHTTPClient();
+		$content = $client->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip' => 'members'])->content;
+
+		self::assertSame('{"experiments":[]}', $content);
 	}
-}
+
+	/** A correctly framed response whose gzip member never ends fails; it is never returned as a partial success. */
+	public function testBothClientsRejectAnIncompleteGzipBody(): void {
+		foreach ([new ReactHttpClient(), new PlainHttpHTTPClient()] as $client) {
+			try {
+				$client->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip' => 'incomplete']);
+				self::fail(get_class($client) . ' returned an incomplete gzip body');
+			} catch (HttpClientError $e) {
+				self::assertSame('HTTP Client failed to decode the gzip response body', $e->getMessage(), get_class($client));
+			}
+			$complete = $client->get("http://127.0.0.1:{$this->port}/context")->content;
+			self::assertSame('{"experiments":[]}', $complete, get_class($client));
+		}
+	}}
