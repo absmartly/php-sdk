@@ -55,6 +55,12 @@ if ($method === 'GET' && $gzipTest === 'retry' && $requestCount === 1) {
 	echo gzencode('unavailable');
 	return;
 }
+if ($method === 'GET' && $gzipTest === 'lowercase') {
+	// HTTP/2 sends every header name in lower case.
+	header('content-encoding: gzip');
+	echo gzencode('{"experiments":[]}');
+	return;
+}
 if ($method === 'GET' && $gzipTest === 'stacked') {
 	// Two Content-Encoding lines: gzip applied first, then br.
 	header('Content-Encoding: gzip');

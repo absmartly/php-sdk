@@ -259,16 +259,25 @@ class HTTPClient implements HttpClientInterface {
 		$this->responseHeaders->contentEncoding = '';
 		$responseHeaders = $this->responseHeaders;
 		curl_setopt($this->curlHandle, CURLOPT_HEADERFUNCTION, static function($handle, string $line) use ($responseHeaders): int {
-			if (strncmp($line, 'HTTP/', 5) === 0) {
-				// Every response starts here, a 1xx or a retried attempt too: only the final one's coding counts.
-				$responseHeaders->contentEncoding = '';
-			}
-			elseif (stripos($line, 'content-encoding:') === 0) {
-				$coding = trim(substr($line, 17));
-				$responseHeaders->contentEncoding .= ($responseHeaders->contentEncoding === '' ? '' : ', ') . $coding;
-			}
+			$responseHeaders->contentEncoding = self::contentEncodingAfter($responseHeaders->contentEncoding, $line);
 			return strlen($line);
 		});
+	}
+
+	/**
+	 * The Content-Encoding of a response after reading its header $line, from the value so far. A status line of any
+	 * HTTP version starts a new response (a 1xx or a retried attempt), so only the final one's coding counts.
+	 * Header names are case-insensitive, and HTTP/2 always sends them in lower case.
+	 */
+	private static function contentEncodingAfter(string $contentEncoding, string $line): string {
+		if (strncmp($line, 'HTTP/', 5) === 0) {
+			return '';
+		}
+		if (stripos($line, 'content-encoding:') !== 0) {
+			return $contentEncoding;
+		}
+		$coding = trim(substr($line, 17));
+		return $contentEncoding === '' ? $coding : "$contentEncoding, $coding";
 	}
 
 	public function close(): void {

@@ -412,4 +412,10 @@ class LocalServerIntegrationTest extends TestCase {
 
 		self::assertSame('{"experiments":[]}', $content);
 	}
+
+	public function testCurlHTTPClientReadsALowerCaseContentEncoding(): void {
+		$content = (new PlainHttpHTTPClient())->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip' => 'lowercase'])->content;
+
+		self::assertSame('{"experiments":[]}', $content);
+	}
 }
