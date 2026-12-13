@@ -21,6 +21,11 @@
 - `X-Agent` changes from `absmartly-php-sdk/1.3.0` to `absmartly-php-sdk/1.3.1` for all callers. Update exact-version
   agent filters in exports or dashboards if used.
 
+### Fixed
+
+- On PHP 7.4, `HTTPClient::close()` no longer leaves a closed cURL handle behind: a request after `close()` opens a new
+  one, and the destructor no longer warns `curl_close(): supplied resource is not a valid cURL handle resource`.
+
 ## 1.3.0
 
 ### Added

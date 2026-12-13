@@ -7,6 +7,7 @@ use ABSmartly\SDK\Client\Client;
 use ABSmartly\SDK\Client\ClientConfig;
 use ABSmartly\SDK\Config;
 use ABSmartly\SDK\Context\ContextConfig;
+use ABSmartly\SDK\Exception\HttpClientError;
 use ABSmartly\SDK\Http\HTTPClient;
 use ABSmartly\SDK\Http\HttpClientInterface;
 use ABSmartly\SDK\Http\ReactHttpClient;
@@ -301,5 +302,39 @@ class LocalServerIntegrationTest extends TestCase {
 		self::assertSame("\x1f\x8b", substr($content, 0, 2));
 		self::assertSame('{"experiments":[]}', gzdecode($content));
 		self::assertSame('gzip', $this->recordedRequests()[0]['headers']['accept-encoding'] ?? null);
+	}
+
+	/** On PHP < 8.1 turning decoding off resets the handle; the reset keeps the HTTPS-only hardening. */
+	public function testCurlHTTPClientStillRefusesPlainHttpAfterTheResetForAPut(): void {
+		if (PHP_VERSION_ID >= 80100) {
+			self::markTestSkipped('the handle is only reset before PHP 8.1');
+		}
+		$client = new HTTPClient();
+		$url = "http://127.0.0.1:{$this->port}/context";
+		try {
+			$client->get($url);
+		} catch (HttpClientError $e) {
+		}
+		try {
+			$client->put($url, [], [], '{}');
+			self::fail('a PUT over plain HTTP must be refused');
+		} catch (HttpClientError $e) {
+			self::assertStringContainsString('HTTP Client returned error 1:', $e->getMessage());
+		}
+		self::assertSame([], $this->recordedRequests());
+	}
+
+	/** After close(), the next GET advertises compression again. */
+	public function testCurlHTTPClientAdvertisesCompressionAfterClose(): void {
+		$client = new PlainHttpHTTPClient();
+		$url = "http://127.0.0.1:{$this->port}/context";
+		$client->get($url);
+		$client->close();
+		self::assertSame('{"experiments":[]}', $client->get($url)->content);
+
+		$encodings = array_map(static fn($r) => $r['headers']['accept-encoding'] ?? null, $this->recordedRequests());
+		self::assertCount(2, $encodings);
+		self::assertNotNull($encodings[1]);
+		self::assertSame($encodings[0], $encodings[1]);
 	}
 }
