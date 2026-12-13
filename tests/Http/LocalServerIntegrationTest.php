@@ -377,4 +377,39 @@ class LocalServerIntegrationTest extends TestCase {
 			$complete = $client->get("http://127.0.0.1:{$this->port}/context")->content;
 			self::assertSame('{"experiments":[]}', $complete, get_class($client));
 		}
-	}}
+	}
+	/** An error response labelled gzip that does not decode keeps the released error message, with its body as received. */
+	public function testCurlHTTPClientReportsAnUndecodableErrorBodyAsAnHttpError(): void {
+		$this->expectException(HttpClientError::class);
+		$this->expectExceptionMessage("HTTP Client returned an HTTP error 404 for URL http://127.0.0.1:{$this->port}/context: Response Body: not found");
+		(new PlainHttpHTTPClient())->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip' => 'error-not-gzip']);
+	}
+
+	public function testCurlHTTPClientReportsAGzipErrorBodyDecoded(): void {
+		$this->expectException(HttpClientError::class);
+		$this->expectExceptionMessage("HTTP Client returned an HTTP error 500 for URL http://127.0.0.1:{$this->port}/context: Response Body: server error");
+		(new PlainHttpHTTPClient())->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip' => 'error-gzip']);
+	}
+
+	/** Each attempt is decoded from its own Content-Encoding: a gzip 503 retried into a plain 200 returns the 200. */
+	public function testCurlHTTPClientDecodesEachRetryFromItsOwnContentEncoding(): void {
+		$client = new PlainHttpHTTPClient();
+		$client->retries = 1;
+		$client->totalTimeout = 10000;
+		$response = $client->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip' => 'retry']);
+
+		self::assertSame(200, $response->status);
+		self::assertSame('{"experiments":[]}', $response->content);
+		self::assertCount(2, $this->recordedRequests());
+	}
+
+	/** Two Content-Encoding lines are one list: both codings are undone, the last first. */
+	public function testCurlHTTPClientUndoesEveryContentEncodingLine(): void {
+		if (!function_exists('brotli_compress')) {
+			self::markTestSkipped('ext-brotli is not loaded');
+		}
+		$content = (new PlainHttpHTTPClient())->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip' => 'stacked'])->content;
+
+		self::assertSame('{"experiments":[]}', $content);
+	}
+}

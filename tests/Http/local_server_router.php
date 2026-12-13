@@ -33,6 +33,35 @@ if ($logFile) {
 }
 
 header('Content-Type: application/json');
+$gzipTest = $headers['x-test-gzip'] ?? '';
+$requestCount = $logFile ? count(file($logFile)) : 1;
+if ($method === 'GET' && $gzipTest === 'error-not-gzip') {
+	// An error labelled gzip whose body is not gzip.
+	http_response_code(404);
+	header('Content-Encoding: gzip');
+	echo 'not found';
+	return;
+}
+if ($method === 'GET' && $gzipTest === 'error-gzip') {
+	http_response_code(500);
+	header('Content-Encoding: gzip');
+	echo gzencode('server error');
+	return;
+}
+if ($method === 'GET' && $gzipTest === 'retry' && $requestCount === 1) {
+	// The first attempt is a gzip 503; the retry gets the plain context below.
+	http_response_code(503);
+	header('Content-Encoding: gzip');
+	echo gzencode('unavailable');
+	return;
+}
+if ($method === 'GET' && $gzipTest === 'stacked') {
+	// Two Content-Encoding lines: gzip applied first, then br.
+	header('Content-Encoding: gzip');
+	header('Content-Encoding: br', false);
+	echo brotli_compress(gzencode('{"experiments":[]}'));
+	return;
+}
 if ($method === 'GET') {
 	$contextFile = getenv('ABSMARTLY_TEST_CONTEXT');
 	$context = $contextFile ? (string) file_get_contents($contextFile) : '';
@@ -54,8 +83,8 @@ if ($method === 'GET') {
 	}
 	header('Vary: Accept-Encoding');
 	// X-Test-Gzip: members splits the body into two gzip members, which RFC 1952 allows; X-Test-Gzip: incomplete
-	// sends a correctly framed body whose single gzip member is cut before its end. Both force gzip over br.
-	$gzipTest = $headers['x-test-gzip'] ?? '';
+	// sends a correctly framed body whose single gzip member is cut before its end. Both force gzip over br; the
+	// other X-Test-Gzip cases above force a status or a coding.
 	if (($accepted['br'] ?? 0) > 0 && function_exists('brotli_compress') && $gzipTest === '') {
 		header('Content-Encoding: br');
 		$context = brotli_compress($context);

@@ -111,7 +111,6 @@ class HTTPClient implements HttpClientInterface {
 		curl_setopt($this->curlHandle, CURLOPT_HTTPHEADER, $flatHeaders);
 		curl_setopt($this->curlHandle, CURLOPT_CUSTOMREQUEST, $type);
 		curl_setopt($this->curlHandle, CURLOPT_POSTFIELDS, $data);
-		$this->responseHeaders->contentEncoding = '';
 	}
 
 	/**
@@ -261,7 +260,7 @@ class HTTPClient implements HttpClientInterface {
 		$responseHeaders = $this->responseHeaders;
 		curl_setopt($this->curlHandle, CURLOPT_HEADERFUNCTION, static function($handle, string $line) use ($responseHeaders): int {
 			if (strncmp($line, 'HTTP/', 5) === 0) {
-				// A 1xx response comes before the final one, whose coding is the one that counts.
+				// Every response starts here, a 1xx or a retried attempt too: only the final one's coding counts.
 				$responseHeaders->contentEncoding = '';
 			}
 			elseif (stripos($line, 'content-encoding:') === 0) {
