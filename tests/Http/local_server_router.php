@@ -65,7 +65,6 @@ if ($method === 'GET' && $gzipTest === 'error-gzip') {
 	return;
 }
 if ($method === 'GET' && $gzipTest === 'retry') {
-	// A gzip 503, then an unencoded 200: each attempt has its own coding.
 	if ($requestCount === 1) {
 		http_response_code(503);
 		header('Content-Encoding: gzip');
@@ -94,7 +93,6 @@ if ($method === 'GET') {
 	$context = $contextFile ? (string) file_get_contents($contextFile) : '';
 	$context = $context !== '' ? $context : '{"experiments":[]}';
 
-	// As a CDN would: br, else gzip, when advertised with q > 0 and this PHP can encode it.
 	$accepted = [];
 	foreach (explode(',', $headers['accept-encoding'] ?? '') as $part) {
 		$params = array_map('trim', explode(';', $part));
