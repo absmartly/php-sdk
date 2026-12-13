@@ -418,4 +418,35 @@ class LocalServerIntegrationTest extends TestCase {
 
 		self::assertSame('{"experiments":[]}', $content);
 	}
+
+	/** @dataProvider rejectedErrorBodies */
+	public function testReactHttpClientLeavesARejectedErrorBodyReadable(string $case, string $expectedBody): void {
+		try {
+			(new ReactHttpClient())->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip' => $case]);
+			self::fail('expected a ResponseException');
+		} catch (\React\Http\Message\ResponseException $e) {
+			self::assertSame($expectedBody, $e->getResponse()->getBody()->getContents());
+		}
+	}
+
+	public static function rejectedErrorBodies(): array {
+		return [
+			'not encoded' => ['error-plain', 'not found'],
+			'labelled gzip but not gzip' => ['error-not-gzip', 'not found'],
+			'gzip, decoded' => ['error-gzip', 'server error'],
+		];
+	}
+
+	/** Retries follow the status, never text in a response body the error message quotes. */
+	public function testReactHttpClientDoesNotRetryAnErrorWhoseBodyQuotesARetryableStatus(): void {
+		$client = new ReactHttpClient((new \React\Http\Browser())->withRejectErrorResponse(false));
+		$client->retries = 1;
+		try {
+			$client->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip' => 'error-quotes-503']);
+			self::fail('expected an HttpClientError');
+		} catch (HttpClientError $e) {
+			self::assertSame('HTTP Client returned an HTTP error 404: Response Body: HTTP error 503 upstream', $e->getMessage());
+		}
+		self::assertCount(1, $this->recordedRequests());
+	}
 }

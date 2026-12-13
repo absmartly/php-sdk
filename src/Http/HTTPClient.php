@@ -72,9 +72,6 @@ class HTTPClient implements HttpClientInterface {
 	 */
 	public int $totalTimeout = 0;
 
-	/** @var string[] The content codings the current request advertised; its response is decoded from them. */
-	private array $codings = [];
-	/** The current response's Content-Encoding, read by the handle's header callback. */
 	private \stdClass $responseHeaders;
 
 	private const RETRY_BASE_DELAY_MS = 50;
@@ -82,13 +79,14 @@ class HTTPClient implements HttpClientInterface {
 	// 50ms << 5 already exceeds the 1s cap; capping the shift keeps it from overflowing on large retry counts.
 	private const RETRY_MAX_SHIFT = 5;
 
-	private function setupRequest(string $url, array $query = [], array $headers = [], string $type = 'GET', ?string $data = null): void {
+	/** @return string[] The content codings the request advertises; its response is decoded from them. */
+	private function setupRequest(string $url, array $query = [], array $headers = [], string $type = 'GET', ?string $data = null): array {
 		$this->curlInit();
 		// The SDK decodes the body itself rather than through CURLOPT_ENCODING: libcurl returns the decoded part of a
 		// truncated gzip body without an error.
-		$this->codings = $type === 'GET' && !ContentCoding::hasHeader($headers, 'Accept-Encoding') ? ContentCoding::supported() : [];
-		if ($this->codings) {
-			$headers['Accept-Encoding'] = ContentCoding::acceptEncoding($this->codings);
+		$codings = $type === 'GET' && !ContentCoding::hasHeader($headers, 'Accept-Encoding') ? ContentCoding::supported() : [];
+		if ($codings) {
+			$headers['Accept-Encoding'] = ContentCoding::acceptEncoding($codings);
 		}
 		$flatHeaders = [];
 		foreach ($headers as $header => $value) {
@@ -111,6 +109,8 @@ class HTTPClient implements HttpClientInterface {
 		curl_setopt($this->curlHandle, CURLOPT_HTTPHEADER, $flatHeaders);
 		curl_setopt($this->curlHandle, CURLOPT_CUSTOMREQUEST, $type);
 		curl_setopt($this->curlHandle, CURLOPT_POSTFIELDS, $data);
+
+		return $codings;
 	}
 
 	/**
@@ -119,7 +119,8 @@ class HTTPClient implements HttpClientInterface {
 	 * is left, and no retry starts once the remaining time cannot cover its back-off. A $totalTimeout of 0 or less
 	 * means no total limit and a single attempt, as in v1.0.3; the connect timeout ($timeout) always applies.
 	 */
-	private function fetchResponse(bool $retry): Response {
+	/** @param string[] $codings */
+	private function fetchResponse(bool $retry, array $codings = []): Response {
 		$hasDeadline = $this->totalTimeout > 0;
 		$deadline = $this->nowMs() + $this->totalTimeout;
 		$attempt = 0;
@@ -146,7 +147,7 @@ class HTTPClient implements HttpClientInterface {
 		}
 
 		$status = (int) curl_getinfo($this->curlHandle, CURLINFO_HTTP_CODE);
-		$body = $returnedResponse === false ? null : $this->decodedBody($returnedResponse, $status);
+		$body = $returnedResponse === false ? null : $this->decodedBody($returnedResponse, $status, $codings);
 		$this->throwOnError($body);
 
 		$response = new Response();
@@ -157,12 +158,12 @@ class HTTPClient implements HttpClientInterface {
 	}
 
 	/** A body in a coding the request advertised, decoded; an error response that does not decode is kept as received. */
-	private function decodedBody(string $body, int $status): string {
-		if (!$this->codings) {
+	private function decodedBody(string $body, int $status, array $codings): string {
+		if (!$codings) {
 			return $body;
 		}
 		try {
-			return ContentCoding::decode($body, $this->responseHeaders->contentEncoding, $this->codings);
+			return ContentCoding::decode($body, $this->responseHeaders->contentEncoding, $codings);
 		} catch (HttpClientError $e) {
 			if ($status < 400) {
 				throw $e;
@@ -172,8 +173,7 @@ class HTTPClient implements HttpClientInterface {
 	}
 
 	public function get(string $url, array $query = [], array $headers = []): Response {
-		$this->setupRequest($url, $query, $headers);
-		return $this->fetchResponse(true);
+		return $this->fetchResponse(true, $this->setupRequest($url, $query, $headers));
 	}
 
 	public function put(string $url, array $query = [], array $headers = [], string $body = ''): Response {

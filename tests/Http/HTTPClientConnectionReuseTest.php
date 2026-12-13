@@ -32,10 +32,6 @@ class HTTPClientConnectionReuseTest extends TestCase {
 		proc_close($this->process);
 	}
 
-	/**
-	 * Each request that does not decode (a PUT, a POST, a GET with the caller's own Accept-Encoding) follows a
-	 * decoding GET directly, adds no Accept-Encoding, returns the body as served, and keeps using the connection.
-	 */
 	public function testEveryRequestAfterADecodingGetKeepsTheConnection(): void {
 		$client = new PlainHttpHTTPClient();
 		[$connection, $advertised] = explode(' ', $client->get($this->url)->content, 2);

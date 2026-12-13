@@ -47,6 +47,12 @@ class ContentCodingTest extends TestCase {
 		self::assertSame(self::BODY, ContentCoding::decode(gzencode(self::BODY) . 'trailing', 'gzip', ['gzip']));
 	}
 
+	public function testDecodesGzipMembersLongerThanOneSlice(): void {
+		$first = str_repeat('a', 200000) . random_bytes(100000);
+		$second = random_bytes(150000);
+		self::assertSame($first . $second, ContentCoding::decode(gzencode($first) . gzencode($second), 'gzip', ['gzip']));
+	}
+
 	public function testATruncatedGzipBodyThrows(): void {
 		$this->expectException(HttpClientError::class);
 		ContentCoding::decode(substr(gzencode(self::BODY), 0, -4), 'gzip', ['gzip']);
@@ -57,7 +63,6 @@ class ContentCodingTest extends TestCase {
 		self::assertSame($gzip, ContentCoding::decode($gzip, 'gzip', []));
 		self::assertSame('raw', ContentCoding::decode('raw', 'deflate', ['gzip']));
 		self::assertSame('raw', ContentCoding::decode('raw', 'zstd', ['br', 'gzip']));
-		// An unadvertised coding under an advertised one leaves the whole body as received.
 		self::assertSame($gzip, ContentCoding::decode($gzip, 'zstd, gzip', ['gzip']));
 	}
 

@@ -10,6 +10,7 @@ use React\Http\Message\ResponseException;
 use React\Promise\Promise;
 use React\Promise\PromiseInterface;
 
+use function get_mangled_object_vars;
 use function http_build_query;
 use function microtime;
 use function max;
@@ -39,10 +40,6 @@ class ReactHttpClient implements AsyncHttpClientInterface {
 		$this->browser = $browser ?? new Browser();
 	}
 
-	/**
-	 * Sends a GET. Unless $headers or the injected Browser (withHeader()) sets Accept-Encoding, it advertises the
-	 * response codings this PHP can decode (gzip with ext-zlib, br with ext-brotli) and decodes a response in one.
-	 */
 	public function getAsync(string $url, array $query = [], array $headers = []): PromiseInterface {
 		$url = $this->buildUrl($url, $query);
 		$ownEncoding = ContentCoding::hasHeader($headers, 'Accept-Encoding') || $this->browserSetsHeader('Accept-Encoding');
@@ -61,15 +58,8 @@ class ReactHttpClient implements AsyncHttpClientInterface {
 
 	/** Whether the Browser sends $name by default (Browser::withHeader()); React keeps those headers private. */
 	private function browserSetsHeader(string $name): bool {
-		try {
-			$defaults = new \ReflectionProperty(Browser::class, 'defaultHeaders');
-		} catch (\ReflectionException $e) {
-			return false;
-		}
-		if (PHP_VERSION_ID < 80100) {
-			$defaults->setAccessible(true);
-		}
-		return ContentCoding::hasHeader((array) $defaults->getValue($this->browser), $name);
+		$defaults = get_mangled_object_vars($this->browser)["\0" . Browser::class . "\0defaultHeaders"] ?? [];
+		return ContentCoding::hasHeader((array) $defaults, $name);
 	}
 
 	/**
@@ -84,13 +74,20 @@ class ReactHttpClient implements AsyncHttpClientInterface {
 			throw $error;
 		}
 		$response = $error->getResponse();
-		$body = (string) $response->getBody();
+		$contentEncoding = $response->getHeaderLine('Content-Encoding');
+		// Reading the body moves its stream; a caller of the original exception must still read it from the start.
+		$stream = $response->getBody();
+		$position = $stream->isSeekable() ? $stream->tell() : null;
+		$body = (string) $stream;
 		try {
-			$decoded = ContentCoding::decode($body, $response->getHeaderLine('Content-Encoding'), $codings);
+			$decoded = ContentCoding::decode($body, $contentEncoding, $codings);
 		} catch (HttpClientError $e) {
-			throw $error;
+			$decoded = $body;
 		}
 		if ($decoded === $body) {
+			if ($position !== null) {
+				$stream->seek($position);
+			}
 			throw $error;
 		}
 		throw new ResponseException(
@@ -357,7 +354,8 @@ class ReactHttpClient implements AsyncHttpClientInterface {
 			return ($code >= 500 && $code < 600) || $code === 408 || $code === 429;
 		}
 		if ($error instanceof HttpClientError) {
-			return preg_match('/HTTP error (5\d\d|408|429)\b/', $error->getMessage()) === 1;
+			// Only the status in toResponse()'s message counts, never text in the response body it quotes.
+			return preg_match('/^HTTP Client returned an HTTP error (5\d\d|408|429):/', $error->getMessage()) === 1;
 		}
 		return true;
 	}

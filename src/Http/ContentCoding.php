@@ -16,12 +16,14 @@ use function inflate_get_status;
 use function inflate_init;
 use function sprintf;
 use function strcasecmp;
+use function strlen;
 use function strtolower;
 use function substr;
 use function trim;
 
 use const ZLIB_ENCODING_GZIP;
 use const ZLIB_FINISH;
+use const ZLIB_NO_FLUSH;
 use const ZLIB_STREAM_END;
 
 /**
@@ -32,6 +34,8 @@ use const ZLIB_STREAM_END;
  * @internal
  */
 final class ContentCoding {
+	private const GZIP_SLICE = 65536;
+
 	/**
 	 * The codings this PHP can decode, in preference order.
 	 *
@@ -97,15 +101,25 @@ final class ContentCoding {
 	 */
 	private static function gunzip(string $body) {
 		$decoded = '';
+		$length = strlen($body);
 		$offset = 0;
 		do {
+			// Each member is inflated from slices of at most GZIP_SLICE bytes, never a copy of the whole rest.
 			$context = inflate_init(ZLIB_ENCODING_GZIP);
-			$member = @inflate_add($context, $offset === 0 ? $body : substr($body, $offset), ZLIB_FINISH);
-			if ($member === false || inflate_get_status($context) !== ZLIB_STREAM_END) {
+			$start = $offset;
+			do {
+				$slice = substr($body, $offset, self::GZIP_SLICE);
+				$offset += strlen($slice);
+				$member = @inflate_add($context, $slice, $offset >= $length ? ZLIB_FINISH : ZLIB_NO_FLUSH);
+				if ($member === false) {
+					return false;
+				}
+				$decoded .= $member;
+			} while (inflate_get_status($context) !== ZLIB_STREAM_END && $offset < $length);
+			if (inflate_get_status($context) !== ZLIB_STREAM_END) {
 				return false;
 			}
-			$decoded .= $member;
-			$offset += inflate_get_read_len($context);
+			$offset = $start + inflate_get_read_len($context);
 		} while (substr($body, $offset, 2) === "\x1f\x8b");
 
 		return $decoded;
