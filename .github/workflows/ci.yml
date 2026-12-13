@@ -38,7 +38,8 @@ jobs:
 
       - name: Check the brotli extension loaded
         if: matrix.os == 'ubuntu-latest'
-        run: php -r 'exit(function_exists("brotli_uncompress") ? 0 : 1);'
+        run: |
+          php -r 'exit(function_exists("brotli_uncompress") ? 0 : 1);'
 
       - name: Validate composer.json for Packagist
         run: composer validate --strict
