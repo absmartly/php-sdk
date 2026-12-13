@@ -126,6 +126,20 @@ class ReactHttpClientContentCodingTest extends TestCase {
 		}
 	}
 
+	public function testARejectedErrorResponseThatDoesNotDecodeIsRethrownAsIs(): void {
+		$error = new ResponseException(new ReactResponse(404, ['Content-Encoding' => 'gzip'], 'not gzip'));
+		$browser = $this->createMock(Browser::class);
+		$browser->method('withTimeout')->willReturnSelf();
+		$browser->method('get')->willReturn(reject($error));
+
+		try {
+			(new ReactHttpClient($browser))->get('http://x');
+			self::fail('expected a ResponseException');
+		} catch (ResponseException $e) {
+			self::assertSame($error, $e);
+		}
+	}
+
 	public function testARejectedErrorResponseThatIsNotEncodedIsRethrownAsIs(): void {
 		$error = new ResponseException(new ReactResponse(404, [], 'not found'));
 		$browser = $this->createMock(Browser::class);
