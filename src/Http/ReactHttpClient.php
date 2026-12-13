@@ -40,13 +40,13 @@ class ReactHttpClient implements AsyncHttpClientInterface {
 	}
 
 	/**
-	 * Sends a GET. Unless $headers sets Accept-Encoding, it advertises the response codings this PHP can decode (gzip
-	 * with ext-zlib, br with ext-brotli); a response served with one of them is decoded.
+	 * Sends a GET. Unless $headers or the injected Browser (withHeader()) sets Accept-Encoding, it advertises the
+	 * response codings this PHP can decode (gzip with ext-zlib, br with ext-brotli) and decodes a response in one.
 	 */
 	public function getAsync(string $url, array $query = [], array $headers = []): PromiseInterface {
 		$url = $this->buildUrl($url, $query);
-		// A caller's own Accept-Encoding is sent as is and its response left undecoded, as before.
-		$codings = ContentCoding::hasHeader($headers, 'Accept-Encoding') ? [] : ContentCoding::supported();
+		$ownEncoding = ContentCoding::hasHeader($headers, 'Accept-Encoding') || $this->browserSetsHeader('Accept-Encoding');
+		$codings = $ownEncoding ? [] : ContentCoding::supported();
 		if ($codings) {
 			$headers['Accept-Encoding'] = ContentCoding::acceptEncoding($codings);
 		}
@@ -57,6 +57,19 @@ class ReactHttpClient implements AsyncHttpClientInterface {
 				fn($response) => $this->toResponse($response, $codings),
 				fn(\Throwable $error) => self::rethrowDecoded($error, $codings)
 			));
+	}
+
+	/** Whether the Browser sends $name by default (Browser::withHeader()); React keeps those headers private. */
+	private function browserSetsHeader(string $name): bool {
+		try {
+			$defaults = new \ReflectionProperty(Browser::class, 'defaultHeaders');
+		} catch (\ReflectionException $e) {
+			return false;
+		}
+		if (PHP_VERSION_ID < 80100) {
+			$defaults->setAccessible(true);
+		}
+		return ContentCoding::hasHeader((array) $defaults->getValue($this->browser), $name);
 	}
 
 	/**
@@ -371,7 +384,6 @@ class ReactHttpClient implements AsyncHttpClientInterface {
 			try {
 				$response->content = ContentCoding::decode($response->content, $reactResponse->getHeaderLine('Content-Encoding'), $codings);
 			} catch (HttpClientError $e) {
-				// An error response is reported below with its body as received.
 				if ($response->status < 400) {
 					throw $e;
 				}

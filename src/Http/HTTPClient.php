@@ -79,13 +79,19 @@ class HTTPClient implements HttpClientInterface {
 	private function setupRequest(string $url, array $query = [], array $headers = [], string $type = 'GET', ?string $data = null): void {
 		$decode = $type === 'GET' && !ContentCoding::hasHeader($headers, 'Accept-Encoding');
 		$this->curlInit();
-		if ($this->contentDecoding && !$decode && !self::curlEncodingIsNullable()) {
-			// Before PHP 8.1.21 and 8.2.8 a null CURLOPT_ENCODING is set as "", which keeps decoding on; only a reset
-			// drops it.
-			// curl_reset() keeps the handle's open connections, so the next request can still reuse them.
-			curl_reset($this->curlHandle);
-			$this->setDefaultOptions();
-			$this->contentDecoding = false;
+		// A GET advertises every content coding the linked libcurl decodes (gzip, br when built with brotli, ...) and gets
+		// the response decoded. PUT, POST and a GET with the caller's own Accept-Encoding are sent with none.
+		if ($decode !== $this->contentDecoding) {
+			if ($decode) {
+				curl_setopt($this->curlHandle, CURLOPT_ENCODING, '');
+			}
+			else {
+				// Some PHP releases set a null CURLOPT_ENCODING as "", which keeps decoding on, so reset the handle
+				// instead. curl_reset() keeps its open connections for reuse.
+				curl_reset($this->curlHandle);
+				$this->setDefaultOptions();
+			}
+			$this->contentDecoding = $decode;
 		}
 		$flatHeaders = [];
 		foreach ($headers as $header => $value) {
@@ -108,12 +114,6 @@ class HTTPClient implements HttpClientInterface {
 		curl_setopt($this->curlHandle, CURLOPT_HTTPHEADER, $flatHeaders);
 		curl_setopt($this->curlHandle, CURLOPT_CUSTOMREQUEST, $type);
 		curl_setopt($this->curlHandle, CURLOPT_POSTFIELDS, $data);
-		// A GET advertises every content coding the linked libcurl decodes (gzip, br when built with brotli, ...) and gets
-		// the response decoded. PUT, POST and a GET with the caller's own Accept-Encoding are sent with none, as before.
-		if ($decode !== $this->contentDecoding) {
-			curl_setopt($this->curlHandle, CURLOPT_ENCODING, $decode ? '' : null);
-			$this->contentDecoding = $decode;
-		}
 	}
 
 	/**
@@ -232,11 +232,6 @@ class HTTPClient implements HttpClientInterface {
 		$this->setDefaultOptions();
 	}
 
-	/** Whether curl_setopt() takes a null CURLOPT_ENCODING as "off" (PHP 8.1.21+ and 8.2.8+). */
-	private static function curlEncodingIsNullable(int $phpVersionId = PHP_VERSION_ID): bool {
-		return $phpVersionId >= 80208 || ($phpVersionId >= 80121 && $phpVersionId < 80200);
-	}
-
 	private function setDefaultOptions(): void {
 		// https://php.watch/articles/php-curl-security-hardening
 		curl_setopt_array($this->curlHandle, [
@@ -254,7 +249,6 @@ class HTTPClient implements HttpClientInterface {
 		// curl_close() is a no-op since PHP 8.0 and deprecated since 8.5.
 		if (isset($this->curlHandle) && PHP_VERSION_ID < 80000) {
 			curl_close($this->curlHandle);
-			// A closed handle is not reused, nor closed again by __destruct().
 			$this->curlHandle = null;
 			$this->contentDecoding = false;
 		}

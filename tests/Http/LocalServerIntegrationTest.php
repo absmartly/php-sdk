@@ -13,18 +13,6 @@ use ABSmartly\SDK\Http\HttpClientInterface;
 use ABSmartly\SDK\Http\ReactHttpClient;
 use PHPUnit\Framework\TestCase;
 
-/** HTTPClient over the loopback server's plain HTTP; HTTPClient itself only allows HTTPS. */
-class PlainHttpHTTPClient extends HTTPClient {
-	protected function transfer(int $timeoutMs) {
-		$handle = new \ReflectionProperty(HTTPClient::class, 'curlHandle');
-		if (PHP_VERSION_ID < 80100) {
-			$handle->setAccessible(true);
-		}
-		curl_setopt($handle->getValue($this), CURLOPT_PROTOCOLS, CURLPROTO_HTTP);
-		return parent::transfer($timeoutMs);
-	}
-}
-
 /**
  * ReactHttpClient supports the loopback HTTP server; curl HTTPClient requires HTTPS.
  */
@@ -234,8 +222,11 @@ class LocalServerIntegrationTest extends TestCase {
 		$context = $sdk->createContext($contextConfig);
 		self::assertTrue($context->isReady());
 		self::assertSame(1, $context->getTreatment('exp_test_ab'));
+		// The refresh is served different data, so only a decoded refresh body can change the experiments.
+		file_put_contents($this->contextFile, (string) file_get_contents(__DIR__ . '/../Fixtures/json/refreshed_no_exp_test_abc.json'));
 		$context->refresh();
 		self::assertFalse($context->isFailed());
+		self::assertSame(['exp_test_ab', 'exp_test_not_eligible', 'exp_test_fullon', 'exp_test_new'], $context->getExperiments());
 		$context->publish();
 		$sdk->close();
 
@@ -304,23 +295,6 @@ class LocalServerIntegrationTest extends TestCase {
 		self::assertSame('gzip', $this->recordedRequests()[0]['headers']['accept-encoding'] ?? null);
 	}
 
-	private static function curlEncodingIsNullable(int $phpVersionId): bool {
-		$method = new \ReflectionMethod(HTTPClient::class, 'curlEncodingIsNullable');
-		if (PHP_VERSION_ID < 80100) {
-			$method->setAccessible(true);
-		}
-		return $method->invoke(null, $phpVersionId);
-	}
-
-	/** php-src takes a null CURLOPT_ENCODING as "off" only from 8.1.21 and 8.2.8 (ext/curl, nullable string options). */
-	public function testCurlEncodingIsNullableFromPhp8121And828(): void {
-		$versions = [70433 => false, 80030 => false, 80100 => false, 80120 => false, 80121 => true, 80134 => true,
-			80200 => false, 80207 => false, 80208 => true, 80300 => true, 80504 => true];
-		foreach ($versions as $version => $nullable) {
-			self::assertSame($nullable, self::curlEncodingIsNullable($version), (string) $version);
-		}
-	}
-
 	/** After a decoding GET, a GET with the caller's own Accept-Encoding gets the body as served, on every runtime. */
 	public function testCurlHTTPClientStopsDecodingForACallersOwnAcceptEncodingAfterADecodingGet(): void {
 		$client = new PlainHttpHTTPClient();
@@ -332,11 +306,8 @@ class LocalServerIntegrationTest extends TestCase {
 		self::assertSame('gzip', $this->recordedRequests()[1]['headers']['accept-encoding'] ?? null);
 	}
 
-	/** Before PHP 8.1.21/8.2.8 turning decoding off resets the handle; the reset keeps the HTTPS-only hardening. */
+	/** Turning decoding off resets the handle; the reset keeps the HTTPS-only hardening. */
 	public function testCurlHTTPClientStillRefusesPlainHttpAfterTheResetForAPut(): void {
-		if (self::curlEncodingIsNullable(PHP_VERSION_ID)) {
-			self::markTestSkipped('the handle is only reset before PHP 8.1.21 and 8.2.8');
-		}
 		$client = new HTTPClient();
 		$url = "http://127.0.0.1:{$this->port}/context";
 		try {
@@ -364,5 +335,37 @@ class LocalServerIntegrationTest extends TestCase {
 		self::assertCount(2, $encodings);
 		self::assertNotNull($encodings[1]);
 		self::assertSame($encodings[0], $encodings[1]);
+	}
+
+	/** An Accept-Encoding the injected Browser sends by default is kept, as a per-call one is, and nothing is decoded. */
+	public function testReactHttpClientKeepsABrowserDefaultAcceptEncoding(): void {
+		$browser = (new \React\Http\Browser())->withHeader('accept-encoding', 'gzip;q=1');
+		$content = (new ReactHttpClient($browser))->get("http://127.0.0.1:{$this->port}/context")->content;
+
+		self::assertSame("\x1f\x8b", substr($content, 0, 2));
+		self::assertSame('{"experiments":[]}', gzdecode($content));
+		self::assertSame('gzip;q=1', $this->recordedRequests()[0]['headers']['accept-encoding'] ?? null);
+	}
+
+	public function testReactHttpClientKeepsABrowserDefaultIdentity(): void {
+		$browser = (new \React\Http\Browser())->withHeader('Accept-Encoding', 'identity');
+		$content = (new ReactHttpClient($browser))->get("http://127.0.0.1:{$this->port}/context")->content;
+
+		self::assertSame('{"experiments":[]}', $content);
+		self::assertSame('identity', $this->recordedRequests()[0]['headers']['accept-encoding'] ?? null);
+	}
+
+	/** A gzip body of several members (RFC 1952 section 2.2) is decoded whole, not cut after the first. */
+	public function testReactHttpClientDecodesAMultiMemberGzipBodyWhole(): void {
+		$client = new ReactHttpClient();
+		$content = $client->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip-Members' => '2'])->content;
+
+		self::assertSame('{"experiments":[]}', $content);
+	}
+
+	/** libcurl does not decode past the first gzip member; it fails the request instead of returning part of it. */
+	public function testCurlHTTPClientFailsAMultiMemberGzipBodyRatherThanTruncatingIt(): void {
+		$this->expectException(HttpClientError::class);
+		(new PlainHttpHTTPClient())->get("http://127.0.0.1:{$this->port}/context", [], ['X-Test-Gzip-Members' => '2']);
 	}
 }

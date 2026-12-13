@@ -11,11 +11,12 @@
     `Accept-Encoding` listing every coding it was built to decode (for example `deflate, gzip, br, zstd` on a
     current libcurl 8) and returns the decoded body.
   - `ReactHttpClient` now sends `Accept-Encoding: gzip` on GET (`br, gzip` when the optional `brotli` extension,
-    https://github.com/kjdev/php-ext-brotli, is loaded) and decodes a gzip or br response. A body that does not
-    decode in a coding it advertised fails the request with an `HttpClientError`, as a cURL decoding error does.
-    An HTTP error status is still rejected with ReactPHP's `ResponseException`, with the same message and code; its
-    response body is decoded when it was compressed. An empty body, as in a 204 or 304, is returned as is.
-
+    https://github.com/kjdev/php-ext-brotli, is loaded) and decodes a gzip or br response, including a gzip body of
+    several members. A body that does not decode in a coding it advertised fails the request with an
+    `HttpClientError`, as a cURL decoding error does. An HTTP error status is still rejected with ReactPHP's
+    `ResponseException`, with the same message and code; its response body is decoded when it was compressed. An
+    empty body, as in a 204 or 304, is returned as is. An `Accept-Encoding` set on an injected `Browser`
+    (`withHeader()`) is kept and its response left undecoded, as for one passed with the request.
   Responses without `Content-Encoding` keep working. A GET that passes its own `Accept-Encoding` header is sent with it
   and its body returned undecoded, as before. PUT and POST (event publishing) are unchanged and advertise no coding,
   and the cURL handle and its connections are still reused between requests. No dependency is added; `ext-brotli` is

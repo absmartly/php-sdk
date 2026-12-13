@@ -36,6 +36,21 @@ class ContentCodingTest extends TestCase {
 	public function testUndoesSeveralCodingsLastFirst(): void {
 		self::assertSame(self::BODY, ContentCoding::decode(gzencode(gzencode(self::BODY)), 'gzip, gzip', ['gzip']));
 		self::assertSame(self::BODY, ContentCoding::decode(gzencode(self::BODY), 'identity, gzip', ['gzip']));
+		// "gzip, deflate" means gzip was applied first: the outer deflate is not advertised, so the body is left as
+		// received. Decoding first to last would try gzip on deflate bytes and fail.
+		$deflated = gzcompress(gzencode(self::BODY));
+		self::assertSame($deflated, ContentCoding::decode($deflated, 'gzip, deflate', ['gzip']));
+	}
+
+	public function testDecodesEveryMemberOfAGzipBody(): void {
+		$members = gzencode('{"experiments":') . gzencode('[]}');
+		self::assertSame(self::BODY, ContentCoding::decode($members, 'gzip', ['gzip']));
+		self::assertSame(self::BODY, ContentCoding::decode(gzencode(self::BODY) . 'trailing', 'gzip', ['gzip']));
+	}
+
+	public function testATruncatedGzipBodyThrows(): void {
+		$this->expectException(HttpClientError::class);
+		ContentCoding::decode(substr(gzencode(self::BODY), 0, -4), 'gzip', ['gzip']);
 	}
 
 	public function testACodingThatWasNotAdvertisedIsLeftAsReceived(): void {

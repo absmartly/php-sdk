@@ -53,13 +53,21 @@ if ($method === 'GET') {
 		}
 	}
 	header('Vary: Accept-Encoding');
-	if (($accepted['br'] ?? 0) > 0 && function_exists('brotli_compress')) {
+	$gzipMembers = ($headers['x-test-gzip-members'] ?? '') === '2';
+	if (($accepted['br'] ?? 0) > 0 && function_exists('brotli_compress') && !$gzipMembers) {
 		header('Content-Encoding: br');
 		$context = brotli_compress($context);
 	}
 	elseif (($accepted['gzip'] ?? 0) > 0) {
 		header('Content-Encoding: gzip');
-		$context = gzencode($context);
+		// X-Test-Gzip-Members: 2 splits the body into two gzip members, which RFC 1952 allows.
+		if ($gzipMembers) {
+			$half = intdiv(strlen($context), 2);
+			$context = gzencode(substr($context, 0, $half)) . gzencode(substr($context, $half));
+		}
+		else {
+			$context = gzencode($context);
+		}
 	}
 	echo $context;
 } else {

@@ -8,13 +8,22 @@ use function array_reverse;
 use function brotli_uncompress;
 use function explode;
 use function function_exists;
-use function gzdecode;
 use function implode;
 use function in_array;
+use function inflate_add;
+use function inflate_get_read_len;
+use function inflate_get_status;
+use function inflate_init;
 use function sprintf;
 use function strcasecmp;
+use function strncmp;
 use function strtolower;
+use function substr;
 use function trim;
+
+use const ZLIB_ENCODING_GZIP;
+use const ZLIB_FINISH;
+use const ZLIB_STREAM_END;
 
 /**
  * Response content codings for ReactHttpClient's GET: which codings this PHP can decode, and decoding a body served
@@ -34,7 +43,7 @@ final class ContentCoding {
 		if (function_exists('brotli_uncompress')) {
 			$codings[] = 'br';
 		}
-		if (function_exists('gzdecode')) {
+		if (function_exists('inflate_init')) {
 			$codings[] = 'gzip';
 		}
 		return $codings;
@@ -47,14 +56,14 @@ final class ContentCoding {
 
 	/**
 	 * Decodes a body served with $contentEncoding (a Content-Encoding value such as "gzip"; several codings are undone
-	 * last first). An empty body, a body with no coding, only "identity", or a coding that was not advertised is returned unchanged,
-	 * as before the SDK decoded responses.
+	 * last first). An empty body, a body with no coding, only "identity", or a coding that was not advertised is
+	 * returned unchanged.
 	 *
 	 * @param string[] $codings The codings that were advertised, as from supported().
 	 * @throws HttpClientError When a body in an advertised coding does not decode.
 	 */
 	public static function decode(string $body, string $contentEncoding, array $codings): string {
-		// An empty body (a 204, a 304, ...) has nothing to decode, as libcurl also treats it.
+		// A 204 or 304 may be labelled with a coding but has no body; libcurl returns it as empty too.
 		if ($body === '') {
 			return $body;
 		}
@@ -71,7 +80,7 @@ final class ContentCoding {
 				return $original;
 			}
 
-			$decoded = $coding === 'gzip' ? @gzdecode($body) : @brotli_uncompress($body);
+			$decoded = $coding === 'gzip' ? self::gunzip($body) : @brotli_uncompress($body);
 			if ($decoded === false) {
 				throw new HttpClientError(sprintf('HTTP Client failed to decode the %s response body', $coding));
 			}
@@ -79,6 +88,27 @@ final class ContentCoding {
 		}
 
 		return $body;
+	}
+
+	/**
+	 * Decodes every member of a gzip body (RFC 1952 section 2.2), as Java's GZIPInputStream and Node's gunzip do;
+	 * gzdecode() stops after the first. Bytes after the last member that do not start another one are ignored.
+	 *
+	 * @return string|false
+	 */
+	private static function gunzip(string $body) {
+		$decoded = '';
+		do {
+			$context = inflate_init(ZLIB_ENCODING_GZIP);
+			$member = @inflate_add($context, $body, ZLIB_FINISH);
+			if ($member === false || inflate_get_status($context) !== ZLIB_STREAM_END) {
+				return false;
+			}
+			$decoded .= $member;
+			$body = (string) substr($body, inflate_get_read_len($context));
+		} while (strncmp($body, "\x1f\x8b", 2) === 0);
+
+		return $decoded;
 	}
 
 	/** Whether $headers (name => value) set $name, compared case-insensitively. */
