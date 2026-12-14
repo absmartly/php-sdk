@@ -33,6 +33,13 @@ jobs:
           php-version: ${{ matrix.php }}
           coverage: pcov
           ini-values: assert.exception=1, zend.assertions=1
+          # The optional brotli extension runs ReactHttpClient's br tests, which skip without it.
+          extensions: ${{ matrix.os == 'ubuntu-latest' && 'brotli' || '' }}
+
+      - name: Check the brotli extension loaded
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          php -r 'exit(function_exists("brotli_uncompress") ? 0 : 1);'
 
       - name: Validate composer.json for Packagist
         run: composer validate --strict

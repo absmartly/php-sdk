@@ -164,4 +164,31 @@ class HTTPClientRetryTest extends TestCase {
 		self::assertCount(1, $client->attemptTimeouts);
 		self::assertSame([], $client->sleeps);
 	}
+
+	/** @dataProvider headerLines */
+	public function testContentEncodingIsReadFromTheFinalResponsesHeaderLines(array $lines, string $expected): void {
+		$read = new \ReflectionMethod(HTTPClient::class, 'contentEncodingAfter');
+		if (PHP_VERSION_ID < 80100) {
+			$read->setAccessible(true);
+		}
+		$contentEncoding = '';
+		foreach ($lines as $line) {
+			$contentEncoding = $read->invoke(null, $contentEncoding, "$line\r\n");
+		}
+		self::assertSame($expected, $contentEncoding);
+	}
+
+	public static function headerLines(): array {
+		return [
+			'HTTP/1.1' => [['HTTP/1.1 200 OK', 'Content-Encoding: gzip', ''], 'gzip'],
+			'HTTP/2 lower case' => [['HTTP/2 200', 'content-encoding: gzip', ''], 'gzip'],
+			'two lines' => [['HTTP/1.1 200 OK', 'Content-Encoding: gzip', 'CONTENT-ENCODING:  br ', ''], 'gzip, br'],
+			'none' => [['HTTP/1.1 200 OK', 'Content-Type: application/json', ''], ''],
+			'retried over HTTP/2' => [['HTTP/2 503', 'content-encoding: gzip', '', 'HTTP/2 200', ''], ''],
+			'after a 100 Continue' => [['HTTP/1.1 100 Continue', 'Content-Encoding: br', '', 'HTTP/1.1 200 OK', 'Content-Encoding: gzip', ''], 'gzip'],
+			'not a Content-Encoding' => [['HTTP/1.1 200 OK', 'X-Content-Encoding: br', ''], ''],
+			'no space after the colon' => [['HTTP/1.1 200 OK', 'Content-Encoding:gzip', ''], 'gzip'],
+			'a longer header name' => [['HTTP/1.1 200 OK', 'Content-Encoding-Extra: br', ''], ''],
+		];
+	}
 }

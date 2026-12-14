@@ -20,7 +20,12 @@ use function max;
 use function rtrim;
 use function min;
 use function sprintf;
+use function stripos;
+use function strlen;
+use function strncmp;
 use function strpos;
+use function substr;
+use function trim;
 use function usleep;
 
 use const CURL_SSLVERSION_TLSv1_2;
@@ -30,6 +35,7 @@ use const CURLINFO_EFFECTIVE_URL;
 use const CURLINFO_HTTP_CODE;
 use const CURLOPT_CONNECTTIMEOUT_MS;
 use const CURLOPT_CUSTOMREQUEST;
+use const CURLOPT_HEADERFUNCTION;
 use const CURLOPT_HTTPHEADER;
 use const CURLOPT_MAXREDIRS;
 use const CURLOPT_POSTFIELDS;
@@ -66,13 +72,22 @@ class HTTPClient implements HttpClientInterface {
 	 */
 	public int $totalTimeout = 0;
 
+	private \stdClass $responseHeaders;
+
 	private const RETRY_BASE_DELAY_MS = 50;
 	private const RETRY_MAX_DELAY_MS = 1000;
 	// 50ms << 5 already exceeds the 1s cap; capping the shift keeps it from overflowing on large retry counts.
 	private const RETRY_MAX_SHIFT = 5;
 
-	private function setupRequest(string $url, array $query = [], array $headers = [], string $type = 'GET', ?string $data = null): void {
+	/** @return string[] The content codings the request advertises; its response is decoded from them. */
+	private function setupRequest(string $url, array $query = [], array $headers = [], string $type = 'GET', ?string $data = null): array {
 		$this->curlInit();
+		// The SDK decodes the body itself rather than through CURLOPT_ENCODING: libcurl returns the decoded part of a
+		// truncated gzip body without an error.
+		$codings = $type === 'GET' && !ContentCoding::hasHeader($headers, 'Accept-Encoding') ? ContentCoding::supported() : [];
+		if ($codings) {
+			$headers['Accept-Encoding'] = ContentCoding::acceptEncoding($codings);
+		}
 		$flatHeaders = [];
 		foreach ($headers as $header => $value) {
 			$flatHeaders[] = "$header: $value";
@@ -94,6 +109,8 @@ class HTTPClient implements HttpClientInterface {
 		curl_setopt($this->curlHandle, CURLOPT_HTTPHEADER, $flatHeaders);
 		curl_setopt($this->curlHandle, CURLOPT_CUSTOMREQUEST, $type);
 		curl_setopt($this->curlHandle, CURLOPT_POSTFIELDS, $data);
+
+		return $codings;
 	}
 
 	/**
@@ -102,7 +119,8 @@ class HTTPClient implements HttpClientInterface {
 	 * is left, and no retry starts once the remaining time cannot cover its back-off. A $totalTimeout of 0 or less
 	 * means no total limit and a single attempt, as in v1.0.3; the connect timeout ($timeout) always applies.
 	 */
-	private function fetchResponse(bool $retry): Response {
+	/** @param string[] $codings */
+	private function fetchResponse(bool $retry, array $codings = []): Response {
 		$hasDeadline = $this->totalTimeout > 0;
 		$deadline = $this->nowMs() + $this->totalTimeout;
 		$attempt = 0;
@@ -128,18 +146,34 @@ class HTTPClient implements HttpClientInterface {
 			++$attempt;
 		}
 
-		$this->throwOnError($returnedResponse === false ? null : $returnedResponse);
+		$status = (int) curl_getinfo($this->curlHandle, CURLINFO_HTTP_CODE);
+		$body = $returnedResponse === false ? null : $this->decodedBody($returnedResponse, $status, $codings);
+		$this->throwOnError($body);
 
 		$response = new Response();
-		$response->content = (string) $returnedResponse;
-		$response->status = (int) curl_getinfo($this->curlHandle, CURLINFO_HTTP_CODE);
+		$response->content = (string) $body;
+		$response->status = $status;
 
 		return $response;
 	}
 
+	/** A body in a coding the request advertised, decoded; an error response that does not decode is kept as received. */
+	private function decodedBody(string $body, int $status, array $codings): string {
+		if (!$codings) {
+			return $body;
+		}
+		try {
+			return ContentCoding::decode($body, $this->responseHeaders->contentEncoding, $codings);
+		} catch (HttpClientError $e) {
+			if ($status < 400) {
+				throw $e;
+			}
+			return $body;
+		}
+	}
+
 	public function get(string $url, array $query = [], array $headers = []): Response {
-		$this->setupRequest($url, $query, $headers);
-		return $this->fetchResponse(true);
+		return $this->fetchResponse(true, $this->setupRequest($url, $query, $headers));
 	}
 
 	public function put(string $url, array $query = [], array $headers = [], string $body = ''): Response {
@@ -219,12 +253,38 @@ class HTTPClient implements HttpClientInterface {
 			CURLOPT_SSL_VERIFYPEER => true,
 			CURLOPT_SSLVERSION => CURL_SSLVERSION_TLSv1_2,
 		]);
+
+		// The callback writes to its own object, not $this, so the handle does not keep the client alive.
+		$this->responseHeaders = new \stdClass();
+		$this->responseHeaders->contentEncoding = '';
+		$responseHeaders = $this->responseHeaders;
+		curl_setopt($this->curlHandle, CURLOPT_HEADERFUNCTION, static function($handle, string $line) use ($responseHeaders): int {
+			$responseHeaders->contentEncoding = self::contentEncodingAfter($responseHeaders->contentEncoding, $line);
+			return strlen($line);
+		});
+	}
+
+	/**
+	 * The Content-Encoding of a response after reading its header $line, from the value so far. A status line of any
+	 * HTTP version starts a new response (a 1xx or a retried attempt), so only the final one's coding counts.
+	 * Header names are case-insensitive, and HTTP/2 always sends them in lower case.
+	 */
+	private static function contentEncodingAfter(string $contentEncoding, string $line): string {
+		if (strncmp($line, 'HTTP/', 5) === 0) {
+			return '';
+		}
+		if (stripos($line, 'content-encoding:') !== 0) {
+			return $contentEncoding;
+		}
+		$coding = trim(substr($line, 17));
+		return $contentEncoding === '' ? $coding : "$contentEncoding, $coding";
 	}
 
 	public function close(): void {
 		// curl_close() is a no-op since PHP 8.0 and deprecated since 8.5.
 		if (isset($this->curlHandle) && PHP_VERSION_ID < 80000) {
 			curl_close($this->curlHandle);
+			$this->curlHandle = null;
 		}
 	}
 

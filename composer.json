@@ -18,7 +18,8 @@
     "suggest": {
         "react/http": "Required for the ReactPHP async HTTP client (^1.9).",
         "react/async": "Required for the ReactPHP async HTTP client (^3.0 || ^4.0).",
-        "react/promise": "Required for async SDK methods (^3.0)."
+        "react/promise": "Required for async SDK methods (^3.0).",
+        "ext-brotli": "Lets the HTTP clients request and decode Brotli (br) context responses (https://github.com/kjdev/php-ext-brotli)."
     },
     "license": "MIT",
     "autoload": {

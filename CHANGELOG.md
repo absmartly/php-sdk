@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.3.1
+
+### Changed
+
+- **The context GET asks for a compressed response and decodes it**, as the other SDKs' HTTP clients do (cross-SDK
+  capabilities `contextFetchCompression` and `contextFetchBrotli`). This changes the GET request on the wire for
+  everyone using the built-in HTTP clients:
+  - Both `HTTPClient` (the default, cURL) and `ReactHttpClient` now send `Accept-Encoding: gzip` on GET
+    (`br, gzip` when the optional `brotli` extension, https://github.com/kjdev/php-ext-brotli, is loaded) and decode a
+    gzip or br response, including a gzip body of several members. The SDK decodes the body itself, not libcurl,
+    because libcurl returns the decoded part of a truncated gzip body as a success.
+  - A body that does not decode in a coding the client advertised, including a truncated one, fails the request with
+    an `HttpClientError`. An HTTP error response keeps its body as received when it does not decode.
+  - `ReactHttpClient`: an HTTP error status is still rejected with ReactPHP's `ResponseException`, with the same
+    message and code; its response body is decoded when it was compressed. An `Accept-Encoding` set on an injected
+    `Browser` (`withHeader()`) is kept and its response left undecoded, as for one passed with the request.
+  - An empty body, as in a 204 or 304, is returned as is.
+
+  Responses without `Content-Encoding` keep working. A GET that passes its own `Accept-Encoding` header is sent with it
+  and its body returned undecoded, as before. PUT and POST (event publishing) are unchanged and advertise no coding,
+  and the cURL handle and its connections are reused between requests as before. No dependency is added;
+  `ext-brotli` is only suggested. Custom `HttpClientInterface` implementations are not affected.
+- `X-Agent` changes from `absmartly-php-sdk/1.3.0` to `absmartly-php-sdk/1.3.1` for all callers. Update exact-version
+  agent filters in exports or dashboards if used.
+
+### Fixed
+
+- `ReactHttpClient` decides whether to retry an HTTP error from its status only. It retried a 4xx whose response
+  body quoted a retryable status (such as "HTTP error 503").
+- On PHP 7.4, `HTTPClient::close()` no longer leaves a closed cURL handle behind: a request after `close()` opens a new
+  one, and the destructor no longer warns `curl_close(): supplied resource is not a valid cURL handle resource`.
+
 ## 1.3.0
 
 ### Added
