@@ -1004,6 +1004,21 @@ class ContextHoldoutTest extends TestCase {
 		self::assertSame(0, $context->peekTreatment('exp_first'));
 	}
 
+	public function testLateUnitDoesNotSwitchTheWinnerOfAnExposedVariableReadWithASwitchback(): void {
+		$first = self::coveredBy(self::withVariables(self::experiment(1, 'exp_first', 'user_id'), 'key'), 11);
+		$first->variants[1]->config = '{"key":"from_first"}';
+		$second = self::withVariables(self::experiment(3, 'exp_second'), 'key');
+		$context = $this->createContext(self::data([self::holdout(11, 'holdout_late', self::HOLDOUT_B_SEED, 'user_id')],
+			...self::withSwitchback(true, $first, $second)));
+		$context->setAttributeValue('age', 5);
+		$context->setAttribute('store_key', 'store-42');
+
+		self::assertSame('treatment', $context->getVariableValue('key', 'default'));
+		$context->setUnit('user_id', self::UID);
+		self::assertSame('treatment', $context->getVariableValue('key', 'default'));
+		$this->assertPublished($context, self::exposure(3, 'exp_second', self::NORMAL_VARIANT));
+	}
+
 	// A peek pins nothing: the unit set after it re-resolves the covered candidate, which then wins the key.
 	public function testLateUnitAfterAPeekLetsTheCoveredCandidateWin(): void {
 		$first = self::coveredBy(self::withVariables(self::experiment(1, 'exp_first', 'user_id'), 'late_key'), 11);
@@ -1015,6 +1030,22 @@ class ContextHoldoutTest extends TestCase {
 		self::assertSame('treatment', $context->peekVariableValue('late_key', 'default'));
 		$context->setUnit('user_id', self::UID);
 		self::assertSame('from_first', $context->getVariableValue('late_key', 'default'));
+		$this->assertPublished($context, self::exposure(1, 'exp_first', self::NORMAL_VARIANT, true, false, false, false, false,
+			false, 'user_id'), self::holdoutExposure(11, 'holdout_late', 1, 'user_id'));
+	}
+
+	public function testLateUnitAfterAPeekLetsTheCoveredCandidateWinWithASwitchback(): void {
+		$first = self::coveredBy(self::withVariables(self::experiment(1, 'exp_first', 'user_id'), 'key'), 11);
+		$first->variants[1]->config = '{"key":"from_first"}';
+		$second = self::withVariables(self::experiment(3, 'exp_second'), 'key');
+		$context = $this->createContext(self::data([self::holdout(11, 'holdout_late', self::HOLDOUT_B_SEED, 'user_id')],
+			...self::withSwitchback(true, $first, $second)));
+		$context->setAttributeValue('age', 5);
+		$context->setAttribute('store_key', 'store-42');
+
+		self::assertSame('treatment', $context->peekVariableValue('key', 'default'));
+		$context->setUnit('user_id', self::UID);
+		self::assertSame('from_first', $context->getVariableValue('key', 'default'));
 		$this->assertPublished($context, self::exposure(1, 'exp_first', self::NORMAL_VARIANT, true, false, false, false, false,
 			false, 'user_id'), self::holdoutExposure(11, 'holdout_late', 1, 'user_id'));
 	}
@@ -1159,6 +1190,194 @@ class ContextHoldoutTest extends TestCase {
 		self::assertSame('from_assigned', $context->getVariableValue('shared', 'default'));
 		$this->assertPublished($context, self::holdoutExposure(11, 'holdout_a', 0),
 			self::exposure(2, 'exp_var_key_assigned', self::NORMAL_VARIANT));
+	}
+
+	/** Both variable walks: getVariableValue() takes the second one while the data holds a switchback. */
+	public static function variableWalksByHoldoutArm(): array {
+		return [
+			'held out' => [false, 0],
+			'not held out' => [false, 1],
+			'held out, with a switchback' => [true, 0],
+			'not held out, with a switchback' => [true, 1],
+		];
+	}
+
+	/** Covered exp_loser fails its strict audience (age >= 20) until 'age' is raised; exp_winner then serves 'key'. */
+	private function createLosingCandidateContext(bool $withSwitchback, int $arm, $logger = null, bool $coverWinner = false): Context {
+		$loser = self::coveredBy(self::withVariables(self::experiment(1, 'exp_loser'), 'key'), 11);
+		$loser->audienceStrict = true;
+		$loser->audience = '{"filter":[{"gte":[{"var":"age"},{"value":20}]}]}';
+		$winner = self::withVariables(self::experiment(3, 'exp_winner'), 'key');
+		$winner->variants[1]->config = '{"key":"from_winner"}';
+		if ($coverWinner) {
+			self::coveredBy($winner, 11);
+		}
+		$context = $this->createContext(self::data([self::holdoutWithArm($arm)],
+			...self::withSwitchback($withSwitchback, $loser, $winner)), [self::UNIT_TYPE => self::UID], [], [], $logger);
+		$context->setAttributeValue('age', 5);
+		$context->setAttribute('store_key', 'store-42');
+		return $context;
+	}
+
+	private static function holdoutWithArm(int $arm, int $id = 11, string $name = 'holdout_a'): object {
+		$holdout = self::holdout($id, $name, self::HOLDOUT_A_SEED);
+		$holdout->split = $arm === 0 ? [1.0, 0.0] : [0.0, 1.0];
+		return $holdout;
+	}
+
+	/** Adds a switchback that also defines 'key' and, like exp_loser, fails its strict audience. */
+	private static function withSwitchback(bool $withSwitchback, object ...$experiments): array {
+		if ($withSwitchback) {
+			$switchback = self::withVariables(self::experiment(2, 'exp_switchback'), 'key');
+			$switchback->audienceStrict = true;
+			$switchback->audience = '{"filter":[{"gte":[{"var":"age"},{"value":200}]}]}';
+			$switchback->randomizationType = 'switchback';
+			$switchback->switchbackClusters = (object) [self::UNIT_TYPE => 'store_key'];
+			$switchback->switchbackStartAt = 1767225600000;
+			$switchback->switchbackPeriodMs = 3600000;
+			$experiments[] = $switchback;
+		}
+		return $experiments;
+	}
+
+	/** @dataProvider variableWalksByHoldoutArm */
+	public function testLosingVariableCandidateQueuesItsHoldoutExposureOnceForEitherArm(bool $withSwitchback, int $arm): void {
+		$context = $this->createLosingCandidateContext($withSwitchback, $arm);
+
+		self::assertSame('from_winner', $context->peekVariableValue('key', 'default'));
+		self::assertSame(0, $context->getPendingCount());
+
+		self::assertSame('from_winner', $context->getVariableValue('key', 'default'));
+		self::assertSame('from_winner', $context->getVariableValue('key', 'default'));
+		$this->assertPublished($context, self::holdoutExposure(11, 'holdout_a', $arm),
+			self::exposure(3, 'exp_winner', self::NORMAL_VARIANT));
+
+		self::assertSame('from_winner', $context->getVariableValue('key', 'default'));
+		self::assertSame(0, $context->getPendingCount());
+	}
+
+	/** @dataProvider variableWalksByHoldoutArm */
+	public function testLosingVariableCandidateSharingItsHoldoutWithTheWinnerQueuesItOnce(bool $withSwitchback, int $arm): void {
+		$context = $this->createLosingCandidateContext($withSwitchback, $arm, null, true);
+
+		self::assertSame($arm === 0 ? 'control' : 'from_winner', $context->getVariableValue('key', 'default'));
+		$expected = [self::holdoutExposure(11, 'holdout_a', $arm)];
+		if ($arm === 1) {
+			$expected[] = self::exposure(3, 'exp_winner', self::NORMAL_VARIANT);
+		}
+		$this->assertPublished($context, ...$expected);
+	}
+
+	/** @dataProvider variableWalksByHoldoutArm */
+	public function testVariableKeyWithoutAWinnerQueuesEveryHoldoutOfItsLosingCandidate(bool $withSwitchback, int $arm): void {
+		$loser = self::coveredBy(self::withVariables(self::experiment(1, 'exp_loser'), 'key'), 11, 12);
+		$loser->audienceStrict = true;
+		$loser->audience = '{"filter":[{"gte":[{"var":"age"},{"value":20}]}]}';
+		$context = $this->createContext(self::data([self::holdoutWithArm($arm), self::holdoutWithArm(1, 12, 'holdout_b')],
+			...self::withSwitchback($withSwitchback, $loser)));
+		$context->setAttributeValue('age', 5);
+		$context->setAttribute('store_key', 'store-42');
+
+		self::assertSame($arm === 0 ? 'control' : 'default', $context->getVariableValue('key', 'default'));
+		$this->assertPublished($context, self::holdoutExposure(11, 'holdout_a', $arm), self::holdoutExposure(12, 'holdout_b', 1));
+	}
+
+	/**
+	 * A unit outside the traffic split is assigned control, so that candidate wins the key and is exposed (Java too,
+	 * which queues the holdout before the winner).
+	 *
+	 * @dataProvider variableWalksByHoldoutArm
+	 */
+	public function testVariableCandidateOutsideItsTrafficSplitWinsUnlessHeldOut(bool $withSwitchback, int $arm): void {
+		$outside = self::coveredBy(self::withVariables(self::experiment(1, 'exp_outside'), 'key'), 11);
+		$outside->trafficSplit = [1.0, 0.0];
+		$later = self::withVariables(self::experiment(3, 'exp_later'), 'key');
+		$context = $this->createContext(self::data([self::holdoutWithArm($arm)],
+			...self::withSwitchback($withSwitchback, $outside, $later)));
+		$context->setAttributeValue('age', 5);
+		$context->setAttribute('store_key', 'store-42');
+
+		self::assertSame($arm === 0 ? 'treatment' : 'control', $context->getVariableValue('key', 'default'));
+		$ineligible = self::exposure(1, 'exp_outside', 0);
+		$ineligible[5] = false;
+		$this->assertPublished($context, ...($arm === 0
+			? [self::holdoutExposure(11, 'holdout_a', 0), self::exposure(3, 'exp_later', self::NORMAL_VARIANT)]
+			: [$ineligible, self::holdoutExposure(11, 'holdout_a', 1)]));
+	}
+
+	/** @dataProvider variableWalksByHoldoutArm */
+	public function testLosingVariableCandidateReadWithGetTreatmentQueuesItsOwnExposureOnce(bool $withSwitchback, int $arm): void {
+		$context = $this->createLosingCandidateContext($withSwitchback, $arm);
+		$context->getVariableValue('key', 'default');
+
+		self::assertSame(0, $context->getTreatment('exp_loser'));
+		self::assertSame(0, $context->getTreatment('exp_loser'));
+		$context->getVariableValue('key', 'default');
+
+		$expected = [self::holdoutExposure(11, 'holdout_a', $arm), self::exposure(3, 'exp_winner', self::NORMAL_VARIANT)];
+		if ($arm === 1) {
+			$expected[] = self::exposure(1, 'exp_loser', 0, false, false, false, false, true);
+		}
+		$this->assertPublished($context, ...$expected);
+	}
+
+	/** @dataProvider variableWalksByHoldoutArm */
+	public function testLosingVariableCandidateThatBecomesAssignedQueuesItsOwnExposureOnce(bool $withSwitchback, int $arm): void {
+		$context = $this->createLosingCandidateContext($withSwitchback, $arm);
+		$context->getVariableValue('key', 'default');
+
+		$context->setAttributeValue('age', 30);
+		$value = $arm === 0 ? 'from_winner' : 'treatment';
+		self::assertSame($value, $context->getVariableValue('key', 'default'));
+		self::assertSame($value, $context->getVariableValue('key', 'default'));
+
+		$expected = [self::holdoutExposure(11, 'holdout_a', $arm), self::exposure(3, 'exp_winner', self::NORMAL_VARIANT)];
+		if ($arm === 1) {
+			$expected[] = self::exposure(1, 'exp_loser', self::NORMAL_VARIANT);
+		}
+		$this->assertPublished($context, ...$expected);
+	}
+
+	/** @dataProvider variableWalksByHoldoutArm */
+	public function testLosingVariableCandidateQueuesItsHoldoutExposureAgainAfterTheCapDroppedIt(bool $withSwitchback, int $arm): void {
+		$context = $this->createLosingCandidateContext($withSwitchback, $arm);
+		$context->getVariableValue('key', 'default');
+		self::assertSame(2, $context->getPendingCount());
+		$this->eventHandler->prerun = static function () {
+			throw new \RuntimeException('collector down');
+		};
+		$context->maxRetainedEvents = 1;
+		$context->publish();
+		$this->eventHandler->prerun = null;
+		$context->maxRetainedEvents = 10000;
+		self::assertSame(1, $context->getPendingCount());
+		self::assertCount(1, self::property($context, 'droppedHoldoutArms'));
+
+		self::assertSame('from_winner', $context->getVariableValue('key', 'default'));
+		self::assertSame('from_winner', $context->getVariableValue('key', 'default'));
+		self::assertSame([], self::property($context, 'droppedHoldoutArms'));
+		$this->assertPublished($context, self::exposure(3, 'exp_winner', self::NORMAL_VARIANT),
+			self::holdoutExposure(11, 'holdout_a', $arm));
+	}
+
+	/** @dataProvider variableWalksByHoldoutArm */
+	public function testThrowingLoggerOnALosingCandidatesHoldoutStillQueuesTheWinner(bool $withSwitchback, int $arm): void {
+		$logger = new ThrowingExposureLogger();
+		$logger->throwWhen = fn($exposure) => $exposure->id === 11;
+		$context = $this->createLosingCandidateContext($withSwitchback, $arm, $logger);
+
+		try {
+			$context->getVariableValue('key', 'default');
+			self::fail('the logger error must reach the caller');
+		}
+		catch (\RuntimeException $exception) {
+			self::assertSame('boom', $exception->getMessage());
+		}
+		self::assertSame(2, $context->getPendingCount());
+
+		self::assertSame('from_winner', $context->getVariableValue('key', 'default'));
+		$this->assertPublished($context, self::holdoutExposure(11, 'holdout_a', $arm),
+			self::exposure(3, 'exp_winner', self::NORMAL_VARIANT));
 	}
 
 	public function testPeekVariableValueNeverTriggersHoldoutExposureForEvaluatedCandidates(): void {

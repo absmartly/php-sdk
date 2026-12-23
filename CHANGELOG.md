@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.2
+
+### Fixed
+
+- `getVariableValue()` now records the holdout exposures of every candidate experiment it checks, whether or not the
+  unit is held out, as the Java SDK does. Returned values are unchanged.
+
 ## 1.3.1
 
 ### Changed
