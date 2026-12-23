@@ -321,8 +321,8 @@ Holdouts arrive with the context data (`ContextData::$holdouts`) and cover the e
   are not full-on.
 - The first `getTreatment()` on a covered experiment sends one exposure for each of its holdouts (once per
   holdout and unit type), with the holdout's arm as the variant. A `getVariableValue()` read exposes only the winner
-  experiment and its holdouts, plus the holdouts of suppressed candidates visited before it (or all visited
-  suppressed candidates when nothing wins). It does not expose every covered candidate. `peekTreatment()` and
+  experiment and its holdouts, plus the holdouts of the candidates visited before it (or of all candidates when
+  nothing wins), whichever arm the unit is in. It does not expose the candidates themselves. `peekTreatment()` and
   `peekVariableValue()` send nothing.
 - An override (`setOverride()`) and a matching assignment rule win over a holdout; a custom assignment does not.
 - For a variable key shared by several experiments, a held-out experiment never wins the key (the unit is not

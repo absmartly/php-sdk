@@ -1396,9 +1396,10 @@ class Context {
 	/**
 	 * Queues the experiment's own exposure, unless a holdout suppressed it or it is already exposed, and then each of
 	 * its holdouts' exposures not yet queued, so an exposed assignment re-queues only arms the retained-event cap
-	 * dropped. Callers skip exposed assignments while nothing is dropped, as in JS.
+	 * dropped. Callers skip exposed assignments while nothing is dropped, as in JS. A variable candidate that does not
+	 * win passes $wins false: only its holdouts are queued, and its own exposure stays available to a later read.
 	 */
-	private function triggerExposures(Assignment $assignment): void {
+	private function triggerExposures(Assignment $assignment, bool $wins = true): void {
 		if (($assignment->switchback ?? null) !== null) {
 			// Stamped with the reading that resolved this call's period (java-sdk), since analysis derives the period from
 			// exposedAt. It is kept on the slot rather than the context, so a nested SDK call cannot change it.
@@ -1418,11 +1419,13 @@ class Context {
 		// it is logged, so all of them are queued first and the first logger error is re-thrown afterwards.
 		$error = null;
 		if (!$assignment->suppressed || $assignment->overridden || $assignment->ruleOverride) {
-			try {
-				$this->queueExposure($assignment);
-			}
-			catch (Throwable $exception) {
-				$error = $exception;
+			if ($wins) {
+				try {
+					$this->queueExposure($assignment);
+				}
+				catch (Throwable $exception) {
+					$error = $exception;
+				}
 			}
 		}
 		else {
@@ -1465,7 +1468,7 @@ class Context {
 	 * variants define $key, in ascending id order; the winner is the first one the unit is assigned, overridden or
 	 * rule-assigned to. Only the winner is exposed (by getVariableValue, not peek), and when its variant lacks $key the
 	 * default is returned: resolution never falls through to a later experiment because of the arm the unit got.
-	 * With no winner, the first candidate a holdout held out supplies its control value (JS); a held-out candidate
+	 * With no winner, the first candidate a holdout held out supplies its control value (JS); a covered candidate
 	 * that does not win still queues its holdouts' exposures.
 	 */
 	private function resolveVariableValue(string $key, $default, bool $exposeAssignment) {
@@ -1535,13 +1538,13 @@ class Context {
 			}
 
 			$wins = $assignment->assigned || $assignment->overridden || $assignment->ruleOverride;
-			// A held-out candidate that does not win queues only its holdouts' exposures (never its own), so they count
-			// the unit even when a later candidate wins. A logger error is deferred until the walk ends or reaches the
-			// winner, so later held-out candidates are still queued.
-			if ($exposeAssignment && ($wins || $assignment->suppressed)
+			// A covered candidate that does not win queues only its holdouts' exposures (never its own), whatever their
+			// arm, so both arms count the unit even when a later candidate wins (Java). A logger error is deferred until
+			// the walk ends or reaches the winner, so later candidates are still queued.
+			if ($exposeAssignment && ($wins || $assignment->holdoutAssignments !== null)
 				&& (!$assignment->exposed || ($this->hasHoldouts && $this->droppedHoldoutArms !== []))) {
 				try {
-					$this->triggerExposures($assignment);
+					$this->triggerExposures($assignment, $wins);
 				}
 				catch (Throwable $exception) {
 					$error = $error ?? $exception;
@@ -1612,13 +1615,13 @@ class Context {
 			}
 
 			$wins = $assignment->assigned || $assignment->overridden || $assignment->ruleOverride;
-			// A held-out candidate that does not win queues only its holdouts' exposures (never its own), so they count
-			// the unit even when a later candidate wins. A logger error is deferred until the walk ends or reaches the
-			// winner, so later held-out candidates are still queued.
-			if ($exposeAssignment && !($this->closed && $this->hasSwitchbacks) && ($wins || ($assignment->suppressed ?? false))
+			// A covered candidate that does not win queues only its holdouts' exposures (never its own), whatever their
+			// arm, so both arms count the unit even when a later candidate wins (Java). A logger error is deferred until
+			// the walk ends or reaches the winner, so later candidates are still queued.
+			if ($exposeAssignment && !($this->closed && $this->hasSwitchbacks) && ($wins || ($assignment->holdoutAssignments ?? null) !== null)
 				&& (!$assignment->exposed || ($this->hasHoldouts && $this->droppedHoldoutArms !== []))) {
 				try {
-					$this->triggerExposures($assignment);
+					$this->triggerExposures($assignment, $wins);
 				}
 				catch (Throwable $exception) {
 					$error = $error ?? $exception;

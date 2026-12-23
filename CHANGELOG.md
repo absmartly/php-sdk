@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.2
+
+### Fixed
+
+- `getVariableValue()` on a variable key shared by several experiments now records a holdout's exposure for every unit
+  it evaluates, whether or not the holdout holds the unit out, as the Java SDK does. Returned values are unchanged.
+
 ## 1.3.1
 
 ### Changed
