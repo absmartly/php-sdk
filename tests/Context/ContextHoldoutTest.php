@@ -1004,6 +1004,21 @@ class ContextHoldoutTest extends TestCase {
 		self::assertSame(0, $context->peekTreatment('exp_first'));
 	}
 
+	public function testLateUnitDoesNotSwitchTheWinnerOfAnExposedVariableReadWithASwitchback(): void {
+		$first = self::coveredBy(self::withVariables(self::experiment(1, 'exp_first', 'user_id'), 'key'), 11);
+		$first->variants[1]->config = '{"key":"from_first"}';
+		$second = self::withVariables(self::experiment(3, 'exp_second'), 'key');
+		$context = $this->createContext(self::data([self::holdout(11, 'holdout_late', self::HOLDOUT_B_SEED, 'user_id')],
+			...self::withSwitchback(true, $first, $second)));
+		$context->setAttributeValue('age', 5);
+		$context->setAttribute('store_key', 'store-42');
+
+		self::assertSame('treatment', $context->getVariableValue('key', 'default'));
+		$context->setUnit('user_id', self::UID);
+		self::assertSame('treatment', $context->getVariableValue('key', 'default'));
+		$this->assertPublished($context, self::exposure(3, 'exp_second', self::NORMAL_VARIANT));
+	}
+
 	// A peek pins nothing: the unit set after it re-resolves the covered candidate, which then wins the key.
 	public function testLateUnitAfterAPeekLetsTheCoveredCandidateWin(): void {
 		$first = self::coveredBy(self::withVariables(self::experiment(1, 'exp_first', 'user_id'), 'late_key'), 11);

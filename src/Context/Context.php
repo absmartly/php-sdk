@@ -416,8 +416,8 @@ class Context {
 			}
 		}
 
-		// Only an exposed cached assignment can queue a dropped arm again (a new assignment queues its arms anyway), so a
-		// mark whose arm no cached assignment pins any more is forgotten.
+		// Only an exposed cached assignment needs the mark to queue a dropped arm again (any other one checks its arms on
+		// every exposing read), so a mark whose arm no cached assignment pins any more is forgotten.
 		if ($this->droppedHoldoutArms !== []) {
 			$pinned = [];
 			foreach ($this->assignmentCache ?? [] as $assignment) {
