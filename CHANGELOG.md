@@ -4,9 +4,8 @@
 
 ### Fixed
 
-- `getVariableValue()` on a variable key shared by several experiments now records the holdout exposures of every
-  candidate experiment it checks, whether or not the unit is held out, as the Java SDK does. Returned values are
-  unchanged.
+- `getVariableValue()` now records the holdout exposures of every candidate experiment it checks, whether or not the
+  unit is held out, as the Java SDK does. Returned values are unchanged.
 
 ## 1.3.1
 

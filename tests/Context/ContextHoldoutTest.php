@@ -1034,6 +1034,22 @@ class ContextHoldoutTest extends TestCase {
 			false, 'user_id'), self::holdoutExposure(11, 'holdout_late', 1, 'user_id'));
 	}
 
+	public function testLateUnitAfterAPeekLetsTheCoveredCandidateWinWithASwitchback(): void {
+		$first = self::coveredBy(self::withVariables(self::experiment(1, 'exp_first', 'user_id'), 'key'), 11);
+		$first->variants[1]->config = '{"key":"from_first"}';
+		$second = self::withVariables(self::experiment(3, 'exp_second'), 'key');
+		$context = $this->createContext(self::data([self::holdout(11, 'holdout_late', self::HOLDOUT_B_SEED, 'user_id')],
+			...self::withSwitchback(true, $first, $second)));
+		$context->setAttributeValue('age', 5);
+		$context->setAttribute('store_key', 'store-42');
+
+		self::assertSame('treatment', $context->peekVariableValue('key', 'default'));
+		$context->setUnit('user_id', self::UID);
+		self::assertSame('from_first', $context->getVariableValue('key', 'default'));
+		$this->assertPublished($context, self::exposure(1, 'exp_first', self::NORMAL_VARIANT, true, false, false, false, false,
+			false, 'user_id'), self::holdoutExposure(11, 'holdout_late', 1, 'user_id'));
+	}
+
 	// A refresh that rebuilds a passed-over candidate unpins it: the rebuilt assignment is re-resolved for a late unit.
 	public function testRebuiltLoserIsNoLongerPinnedForALateUnit(): void {
 		$first = self::coveredBy(self::withVariables(self::experiment(1, 'exp_first', 'user_id'), 'late_key'), 11);
@@ -1357,6 +1373,7 @@ class ContextHoldoutTest extends TestCase {
 		catch (\RuntimeException $exception) {
 			self::assertSame('boom', $exception->getMessage());
 		}
+		self::assertSame(2, $context->getPendingCount());
 
 		self::assertSame('from_winner', $context->getVariableValue('key', 'default'));
 		$this->assertPublished($context, self::holdoutExposure(11, 'holdout_a', $arm),
