@@ -95,6 +95,7 @@ class Context {
 	private bool $mainBatchPublishing = false;
 	private bool $publishDeferred;
 	private array $deferredEvents = [];
+	private bool $retryFirst = false;
 	private ?int $recoveryAttempts = null;
 	private bool $switchbackPublishFailed = false;
 	private array $achievements = [];
@@ -2090,7 +2091,7 @@ class Context {
 				$this->eventHandler->send($this->publishGroups(), $this->deferredEvents, $this->recoveryAttempts, function (PublishEvent $batch) {
 					$this->removePublished($batch);
 					$this->logPublished($batch);
-				});
+				}, $this->retryFirst);
 			} catch (Exception $exception) {
 				$this->publishFailed($exception, $rethrow);
 			} finally {

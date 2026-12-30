@@ -459,7 +459,7 @@ $context->publish();
 
 If the collector cannot be reached, `publish()` does not throw: the error is logged (as an `Error` event when an event logger is set) and the events stay queued. A failed `close()` throws the publish error and leaves the context open with its events queued; calling `close()` again retries them, and `Close` is emitted only once a close succeeds. The retained queue is capped (oldest events are dropped with an `Error` log).
 
-The default publisher sends pending goals and exposures in sequence. Each request targets 9 MiB of encoded JSON and 9,000 messages after counting one message per unit per event. A single event can use up to 10 MiB. The SDK splits a request on HTTP 413 and makes at most 32 more attempts in that flush. Two consecutive single-event rejections stop recovery sooner. The next publish tries fresh events before the rejected ones. Successful batches leave the queue immediately, so retrying after a later failure sends only unconfirmed events.
+The default publisher sends pending goals and exposures in sequence. Each request targets 9 MiB of encoded JSON and 9,000 messages after counting one message per unit per event. A single event can use up to 10 MiB. The SDK splits a request on HTTP 413 and makes at most 32 more attempts in that flush. Two consecutive single-event rejections stop recovery sooner. When both fresh and rejected events are waiting, successive publishes alternate between starting with fresh events and starting with the oldest retries. Successful batches leave the queue immediately, so retrying after a later failure sends only unconfirmed events.
 
 ### Finalizing
 

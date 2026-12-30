@@ -16,17 +16,18 @@ final class BatchPublisher extends ContextPublisher {
 		$this->client = $client;
 	}
 
-	private function ordered(array $events, array $deferred): iterable {
+	private function ordered(array $events, array $deferred, bool &$retryFirst): iterable {
 		if (!$deferred) {
 			yield from $events;
 			return;
 		}
 
+		$oldest = min($deferred);
 		$groups = [];
 		foreach ($events as $index => $event) {
 			foreach (['exposures', 'goals'] as $key) {
 				foreach ($event->$key as $item) {
-					$round = $deferred[spl_object_id($item)] ?? 0;
+					$round = min($oldest + 1, $deferred[spl_object_id($item)] ?? 0);
 					if (!isset($groups[$round][$index])) {
 						$group = clone $event;
 						$group->exposures = $group->goals = [];
@@ -37,17 +38,23 @@ final class BatchPublisher extends ContextPublisher {
 			}
 		}
 		ksort($groups);
-		foreach ($groups as $group) {
-			yield from $group;
+		$rounds = array_keys($groups);
+		$mixed = isset($groups[0], $rounds[1]);
+		if ($mixed && $retryFirst) {
+			[$rounds[0], $rounds[1]] = [$rounds[1], $rounds[0]];
+		}
+		$retryFirst = $mixed && !$retryFirst;
+		foreach ($rounds as $round) {
+			yield from $groups[$round];
 		}
 	}
 
-	public function send(array $events, array &$deferred, ?int &$attempts, callable $accepted): void {
+	public function send(array $events, array &$deferred, ?int &$attempts, callable $accepted, bool &$retryFirst): void {
 		$remoteFailure = null;
 		$failure = null;
 		$rejected = 0;
 		$round = $deferred ? max($deferred) + 1 : 1;
-		foreach ($this->ordered($events, $deferred) as $event) {
+		foreach ($this->ordered($events, $deferred, $retryFirst) as $event) {
 			$batches = $this->batches($event);
 			while ($entry = $batches->current()) {
 				[$batch, $wire] = $entry;
@@ -85,6 +92,9 @@ final class BatchPublisher extends ContextPublisher {
 				foreach (array_merge($batch->exposures, $batch->goals) as $item) {
 					unset($deferred[spl_object_id($item)]);
 				}
+				if (!$deferred) {
+					$retryFirst = false;
+				}
 				$accepted($batch);
 				$batches->send($reset ? 'reset' : 'grow');
 			}
@@ -98,25 +108,27 @@ final class BatchPublisher extends ContextPublisher {
 		$metadata = clone $event;
 		$metadata->goals = $metadata->exposures = [];
 		$envelope = $metadata->jsonSerialize();
-		$json = json_encode($envelope, JSON_THROW_ON_ERROR);
-		$base = strlen($json);
-		if ($base >= PublishTooLarge::MAX_BYTES) {
-			throw new HttpClientError('Publish metadata exceeds the collector size limit');
-		}
+		unset($envelope->publishedAt);
+		$prefix = substr(json_encode($envelope, JSON_THROW_ON_ERROR), 0, -1) . ',"publishedAt":';
 		$limit = max(1, intdiv(9000, max(1, count($envelope->units ?? []))));
 		$batchLimit = $limit;
 		$exposures = count($event->exposures);
 		$total = $exposures + count($event->goals);
 		$encoded = [];
 		for ($start = 0; $start < $total; $start = $end) {
-			$bytes = $base;
+			$metadata->publishedAt = Context::getTime();
+			$json = $prefix . $metadata->publishedAt;
+			$bytes = strlen($json) + 1;
+			if ($bytes >= PublishTooLarge::MAX_BYTES) {
+				throw new HttpClientError('Publish metadata exceeds the collector size limit');
+			}
 			$end = $start;
 			while ($end < $total && $end - $start < $batchLimit) {
 				$isExposure = $end < $exposures;
 				$item = $isExposure ? $event->exposures[$end] : $event->goals[$end - $exposures];
-				$prefix = $end === $start || $end === $exposures ? ($isExposure ? ',"exposures":[]' : ',"goals":[]') : ',';
+				$separator = $end === $start || $end === $exposures ? ($isExposure ? ',"exposures":[]' : ',"goals":[]') : ',';
 				$encoded[$end] ??= json_encode((object) (array) $item, JSON_THROW_ON_ERROR, 510);
-				$next = $bytes + strlen($prefix) + strlen($encoded[$end]);
+				$next = $bytes + strlen($separator) + strlen($encoded[$end]);
 				if ($end > $start && $next > PublishTooLarge::TARGET_BYTES) {
 					break;
 				}
@@ -128,7 +140,7 @@ final class BatchPublisher extends ContextPublisher {
 			$batch->goals = array_slice($event->goals, max(0, $start - $exposures), max(0, $end - max($start, $exposures)));
 			$wire = null;
 			if ($bytes <= PublishTooLarge::MAX_BYTES) {
-				$wire = substr($json, 0, -1);
+				$wire = $json;
 				if ($batch->goals) {
 					$wire .= ',"goals":[' . implode(',', array_slice($encoded, count($batch->exposures), count($batch->goals))) . ']';
 				}

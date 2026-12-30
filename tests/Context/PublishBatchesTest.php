@@ -122,6 +122,57 @@ class PublishBatchesTest extends TestCase {
 		self::assertSame([['next']], $this->requests);
 	}
 
+	public function testStampsEachRequestAndPublishedBatchAtSendTime(): void {
+		$published = [];
+		$context = $this->context(function ($type, $event) use (&$published) {
+			if ($type === 'Publish') {
+				$published[] = $event->publishedAt;
+			}
+		});
+		$sent = [];
+		$this->onSend = function ($data) use (&$sent) {
+			$sent[] = $data['publishedAt'];
+			$this->now += 1000;
+		};
+		$this->statuses = [413, 200, 200];
+		$context->track('a');
+		$context->track('b');
+		$context->publish();
+		self::assertSame([self::$ANCHOR, self::$ANCHOR + 1000, self::$ANCHOR + 2000], $sent);
+		self::assertSame(array_slice($sent, 1), $published);
+	}
+
+	public function testCombinesRejectedRoundsWhenTheCollectorRecovers(): void {
+		$context = $this->context();
+		$this->onSend = function () {
+			$this->statuses[] = 413;
+		};
+		for ($i = 0; $i < 100; ++$i) {
+			$context->track((string) $i);
+			$context->publish();
+		}
+		self::assertSame(100, $context->pending());
+		$this->requests = [];
+		$this->onSend = null;
+		$context->publish();
+		self::assertLessThanOrEqual(3, count($this->requests));
+		$delivered = array_merge(...$this->requests);
+		sort($delivered, SORT_NUMERIC);
+		self::assertSame(array_map('strval', range(0, 99)), $delivered);
+		self::assertSame(0, $context->pending());
+	}
+
+	public function testOnlyAcknowledgesResponsesInTheSuccessRange(): void {
+		$context = $this->context();
+		$this->statuses = [300, 199, 299];
+		$context->track('goal');
+		foreach ([1, 1, 0] as $pending) {
+			$context->publish();
+			self::assertSame($pending, $context->pending());
+		}
+		self::assertSame([['goal'], ['goal'], ['goal']], $this->requests);
+	}
+
 	public function testOnlyUnconfirmedAndConcurrentGoalsRemainAfterPartialSuccess(): void {
 		$context = $this->context();
 		$this->statuses = [413, 200, 401];
@@ -251,6 +302,33 @@ class PublishBatchesTest extends TestCase {
 		$context->publish();
 		self::assertSame(2, $context->pending());
 		self::assertSame(['goal'], $this->requests[4]);
+	}
+
+	public function testRetriesRecoveredAndFreshGoalsUnderContinuedRejections(): void {
+		$context = $this->context();
+		$this->statuses = [413];
+		$context->track('recovered');
+		$context->publish();
+		$delivered = [];
+		$this->onSend = function () use (&$delivered) {
+			$batch = end($this->requests);
+			$reject = preg_grep('/^bad/', $batch);
+			$this->statuses[] = $reject ? 413 : 200;
+			if (!$reject) {
+				$delivered = array_merge($delivered, $batch);
+			}
+		};
+		for ($i = 0; $i < 6; ++$i) {
+			$context->track("fresh{$i}");
+			$context->track("bad{$i}a");
+			$context->track("bad{$i}b");
+			$context->publish();
+		}
+		foreach (['recovered', 'fresh0', 'fresh1', 'fresh2'] as $name) {
+			self::assertContains($name, $delivered);
+		}
+		self::assertSame(array_unique($delivered), $delivered);
+		self::assertSame(19 - count($delivered), $context->pending());
 	}
 
 	public function testRotatesPreviouslyRejectedGoalsAfterPartialRecovery(): void {
