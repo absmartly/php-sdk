@@ -2525,7 +2525,7 @@ class Context {
 			if ($this->getPendingCount() > 0) {
 				$this->flushEvents(true);
 			}
-			if (!$this->hasSwitchbacks && $this->eventHandler instanceof BatchPublisher && $this->pendingCount) {
+			if ($this->pendingCount && !$this->hasSwitchbacks && $this->eventHandler instanceof BatchPublisher) {
 				$this->flushEvents(true);
 				if ($this->pendingCount) {
 					return;

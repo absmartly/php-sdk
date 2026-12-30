@@ -8,6 +8,8 @@ use ABSmartly\SDK\Config;
 use ABSmartly\SDK\Context\Context;
 use ABSmartly\SDK\Context\ContextConfig;
 use ABSmartly\SDK\Context\ContextData;
+use ABSmartly\SDK\Context\ContextEventLogger;
+use ABSmartly\SDK\Context\ContextEventLoggerEvent;
 use ABSmartly\SDK\Exception\HttpClientError;
 use ABSmartly\SDK\Exception\PublishTooLarge;
 use ABSmartly\SDK\Http\HttpClientInterface;
@@ -147,6 +149,54 @@ class PublishBatchesTest extends TestCase {
 		}
 		self::assertSame(1, $context->pending());
 		self::assertSame([['next']], $this->requests);
+	}
+
+	public function testLocallyRejectedGoalCannotChangeItsPropertiesOnRetry(): void {
+		$context = $this->context();
+		$payload = new class implements \JsonSerializable {
+			public int $calls = 0;
+			public function jsonSerialize(): array {
+				return ++$this->calls === 1 ? ['value' => str_repeat('x', 10 * 1024 * 1024)] : [];
+			}
+		};
+		$context->track('oversized', $payload);
+		for ($attempt = 0; $attempt < 2; ++$attempt) {
+			try {
+				$context->close();
+				self::fail('Expected the original goal to remain oversized');
+			} catch (PublishTooLarge $error) {
+				self::assertFalse($context->isClosed());
+				self::assertSame(1, $context->pending());
+				self::assertSame(1, $payload->calls);
+				self::assertSame([], $this->requests);
+			}
+		}
+		$context->track('later');
+		$context->publish();
+		self::assertSame([['later']], $this->requests);
+		self::assertSame(1, $context->pending());
+		self::assertSame(1, $payload->calls);
+	}
+
+	public function testOversizedLookaheadRetainsNoPayloadAndIsClearedOnEviction(): void {
+		$context = $this->context();
+		$context->maxRetainedEvents = 1;
+		$context->track('first');
+		$context->track('huge', (object) ['value' => str_repeat('x', 10 * 1024 * 1024)]);
+		$this->statuses = [401, 401];
+		$context->publish();
+		$prepared = new \ReflectionProperty(Context::class, 'preparedGoals');
+		if (PHP_VERSION_ID < 80100) {
+			$prepared->setAccessible(true);
+		}
+		self::assertSame(1, $context->pending());
+		self::assertSame([false], array_values($prepared->getValue($context)));
+		$context->track('last');
+		$context->publish();
+		self::assertSame([], $prepared->getValue($context));
+		$context->close();
+		self::assertSame([['first'], ['last'], ['last']], $this->requests);
+		self::assertSame(0, $context->pending());
 	}
 
 	public function testStampsEachRequestAndPublishedBatchAtSendTime(): void {
@@ -819,6 +869,26 @@ class PublishBatchesTest extends TestCase {
 		$context->publish();
 		self::assertSame([['first'], ['late'], ['late']], $this->requests);
 		self::assertTrue($context->isClosed());
+	}
+
+	public function testReadyLoggerCanCloseAnEmptyContextDuringCreation(): void {
+		$http = $this->createMock(HttpClientInterface::class);
+		$http->expects(self::never())->method('put');
+		$client = new Client(new ClientConfig('https://example.com', 'key', 'website', 'production'), $http);
+		$logger = new class implements ContextEventLogger {
+			public array $events = [];
+			public function handleEvent(Context $context, ContextEventLoggerEvent $event): void {
+				$this->events[] = $event->getEvent();
+				if ($event->getEvent() === ContextEventLoggerEvent::Ready) {
+					$context->close();
+				}
+			}
+		};
+		$config = (new ContextConfig())->setUnits(['user' => '1'])->setEventLogger($logger);
+		$context = (new SDK(new Config($client)))->createContextWithData($config, new ContextData());
+		self::assertTrue($context->isClosed());
+		$context->close();
+		self::assertSame(['Ready', 'Close'], $logger->events);
 	}
 
 	public function testDeferredCloseIsConsumedBeforeTheCloseLoggerPublishes(): void {

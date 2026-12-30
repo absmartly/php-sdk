@@ -10,6 +10,7 @@ use React\Http\Message\ResponseException;
 
 final class BatchPublisher extends ContextPublisher {
 	private const TARGET_MESSAGES = 9000;
+	private const OVERSIZED_GOAL = false;
 
 	private Client $client;
 
@@ -174,7 +175,12 @@ final class BatchPublisher extends ContextPublisher {
 				$item = $isExposure ? $event->exposures[$end] : $event->goals[$end - $exposures];
 				$separator = $end === $start || $end === $exposures ? ($isExposure ? ',"exposures":[]' : ',"goals":[]') : ',';
 				$encoded[$end] ??= $preparedGoals[spl_object_id($item)] ?? json_encode((object) (array) $item, JSON_THROW_ON_ERROR, 510);
-				$next = $bytes + strlen($separator) + strlen($encoded[$end]);
+				if (!$isExposure && ($encoded[$end] === self::OVERSIZED_GOAL || strlen($encoded[$end]) > PublishTooLarge::MAX_BYTES)) {
+					$encoded[$end] = self::OVERSIZED_GOAL;
+					$next = PublishTooLarge::MAX_BYTES + 1;
+				} else {
+					$next = $bytes + strlen($separator) + strlen($encoded[$end]);
+				}
 				if ($end > $start && $next > PublishTooLarge::TARGET_BYTES) {
 					break;
 				}
@@ -200,7 +206,11 @@ final class BatchPublisher extends ContextPublisher {
 				$wire .= '}';
 			}
 			foreach ($batch->goals as $goal) {
-				unset($preparedGoals[spl_object_id($goal)]);
+				if ($wire === null) {
+					$preparedGoals[spl_object_id($goal)] = self::OVERSIZED_GOAL;
+				} else {
+					unset($preparedGoals[spl_object_id($goal)]);
+				}
 			}
 			for ($i = max($end, $exposures); isset($encoded[$i]); ++$i) {
 				$preparedGoals[spl_object_id($event->goals[$i - $exposures])] = $encoded[$i];
