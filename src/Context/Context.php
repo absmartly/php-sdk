@@ -91,6 +91,7 @@ class Context {
 	/** A close() requested from a callback during a switchback publish, completed by that publish (or a later one). */
 	private bool $closeDeferred = false;
 	private bool $notifyingClose = false;
+	private bool $nestedCloseRequested = false;
 	private bool $closeNotified = false;
 	/** A switchback publish is running: nested publish()/close() calls leave the drain and its completion to it. */
 	private bool $switchbackPublishing = false;
@@ -2495,7 +2496,11 @@ class Context {
 	 * it, after draining accepted work; a failure leaves the request and unsent events retryable.
 	 */
 	public function close(): void {
-		if ($this->isClosed() || $this->notifyingClose) {
+		if ($this->isClosed()) {
+			return;
+		}
+		if ($this->notifyingClose) {
+			$this->nestedCloseRequested = true;
 			return;
 		}
 
@@ -2547,7 +2552,8 @@ class Context {
 			$goalsBeforeClose = $this->achievements;
 			$exposuresBeforeClose = $this->exposures;
 			$this->notifyCloseOnce();
-			if ($this->pendingCount && ($this->achievements !== $goalsBeforeClose || $this->exposures !== $exposuresBeforeClose)) {
+			$queuedDuringClose = $this->achievements !== $goalsBeforeClose || $this->exposures !== $exposuresBeforeClose;
+			if ($this->pendingCount && ($this->nestedCloseRequested || $queuedDuringClose)) {
 				$this->closeDeferred = true;
 				if (!isset($this->eventHandler)) {
 					return;
@@ -2561,6 +2567,7 @@ class Context {
 			$this->closed = true;
 		} finally {
 			$this->notifyingClose = false;
+			$this->nestedCloseRequested = false;
 		}
 	}
 

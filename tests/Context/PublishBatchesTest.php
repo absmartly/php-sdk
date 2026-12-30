@@ -897,6 +897,35 @@ class PublishBatchesTest extends TestCase {
 		self::assertSame([['first']], $this->requests);
 	}
 
+	public function testNestedCloseDrainsWorkAlreadyQueuedByACustomPublishLogger(): void {
+		$closes = 0;
+		$context = $this->context(function ($type) use (&$context, &$closes) {
+			if ($type === 'Publish' && count($this->requests) === 1) {
+				$context->track('late');
+			} elseif ($type === 'Close' && ++$closes === 1) {
+				$context->close();
+			}
+		}, fn($client) => new ContextPublisher($client));
+		$context->track('first');
+		$context->close();
+		self::assertSame([['first'], ['late']], $this->requests);
+		self::assertSame(1, $closes);
+		self::assertSame(0, $context->pending());
+		self::assertTrue($context->isClosed());
+	}
+
+	public function testCloseCallbackCanQueueAnExposure(): void {
+		$context = $this->context(function ($type) use (&$context) {
+			if ($type === 'Close') {
+				$context->getTreatment('missing');
+			}
+		});
+		$context->close();
+		self::assertSame([['missing']], $this->requests);
+		self::assertSame(0, $context->pending());
+		self::assertTrue($context->isClosed());
+	}
+
 	public function testCustomPublisherDrainsCloseGoalEvenWhenPendingCountStaysTheSame(): void {
 		$context = $this->context(function ($type) use (&$context) {
 			if ($type === 'Publish' && count($this->requests) === 1) {
