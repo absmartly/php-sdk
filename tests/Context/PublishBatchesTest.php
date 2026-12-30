@@ -295,17 +295,19 @@ class PublishBatchesTest extends TestCase {
 					$context->setUnit('device_id', 'd1');
 				}
 			}
-		}, null, self::dataOf(self::switchback(), $device, $served));
+		}, null, self::dataOf(self::switchback(), $device, $served, self::unitExperiment(2, 4, 'unit')));
 		$context->setAttributeValues([self::$CLUSTER_PATH => self::$CLUSTER_KEY, 'device_key' => 'Porto']);
 		$context->getTreatment('exp_sb');
 		$context->setUnit('user_id', 'u1');
+		$context->getTreatment('unit');
 		$context->getTreatment('served');
 		$context->setOverride('device', 1);
 		$context->getTreatment('device');
 		$context->track('goal');
 		$context->publish();
-		self::assertSame([['exp_sb'], ['served'], ['device', 'goal']], $this->requests);
-		self::assertSame([['store_id'], ['store_id', 'user_id'], ['store_id', 'user_id', 'device_id']], $this->unitTypes);
+		$current = ['store_id', 'user_id', 'device_id'];
+		self::assertSame([['exp_sb'], ['unit'], ['served'], ['device', 'goal']], $this->requests);
+		self::assertSame([['store_id'], $current, ['store_id', 'user_id'], $current], $this->unitTypes);
 		self::assertSame($this->unitTypes, $logged);
 		self::assertSame(0, $context->pending());
 	}
