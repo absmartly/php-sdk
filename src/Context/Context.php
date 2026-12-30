@@ -90,9 +90,18 @@ class Context {
 	private array $inFlightExposures = [];
 	/** A close() requested from a callback during a switchback publish, completed by that publish (or a later one). */
 	private bool $closeDeferred = false;
+	private bool $notifyingClose = false;
+	private bool $nestedCloseRequested = false;
+	private bool $closeNotified = false;
 	/** A switchback publish is running: nested publish()/close() calls leave the drain and its completion to it. */
 	private bool $switchbackPublishing = false;
 	private bool $mainBatchPublishing = false;
+	private bool $publishDeferred;
+	private array $deferredEvents = [];
+	private array $preparedGoals = [];
+	private bool $retryFirst = false;
+	private bool $goalTurn = false;
+	private ?int $recoveryAttempts = null;
 	private bool $switchbackPublishFailed = false;
 	private array $achievements = [];
 
@@ -1988,9 +1997,26 @@ class Context {
 	}
 
 	public function flush(): void {
+		if ($this->mainBatchPublishing && $this->eventHandler instanceof BatchPublisher) {
+			$this->publishDeferred = true;
+			return;
+		}
+		$this->recoveryAttempts = null;
 		if (!$this->hasSwitchbacks) {
 			$this->switchbackPublishFailed = false;
+			$this->publishDeferred = false;
 			$this->flushEvents(false);
+			if (!$this->hasSwitchbacks && !$this->switchbackPublishFailed && ($this->publishDeferred || $this->closeDeferred)) {
+				$this->flushEvents(false);
+				if (!$this->hasSwitchbacks && $this->closeDeferred && !$this->pendingCount && !$this->switchbackPublishFailed) {
+					try {
+						$this->close();
+					} catch (Throwable $exception) {
+						return;
+					}
+					return;
+				}
+			}
 			// The send's handler refreshed in the first switchback and asked to close: finish that close here, unless the
 			// send failed, which leaves its batch and the close to the next publish(), as for switchback data.
 			if (!$this->hasSwitchbacks || !$this->closeDeferred || $this->switchbackPublishFailed) {
@@ -2026,11 +2052,11 @@ class Context {
 					return;
 				}
 			}
-			if (($closing || $this->closeDeferred) && $this->pendingCount === 0 && !$this->closed) {
+			if (($closing || $this->closeDeferred) && $this->pendingCount === 0 && !$this->closed && !$this->notifyingClose) {
 				// Seal before notifying Close: callbacks cannot accept work that would have no publisher.
 				$this->closed = true;
 				try {
-					$this->logEvent(ContextEventLoggerEvent::Close, null);
+					$this->notifyCloseOnce();
 				}
 				catch (Throwable $exception) {
 					$this->closed = false;
@@ -2064,6 +2090,22 @@ class Context {
 			return;
 		}
 
+		if ($this->eventHandler instanceof BatchPublisher) {
+			$this->mainBatchPublishing = true;
+			try {
+				[$groups, $pinned] = $this->publishGroups();
+				$this->eventHandler->send($groups, $this->deferredEvents, $this->recoveryAttempts, function (PublishEvent $batch) {
+					$this->removePublished($batch);
+					$this->logPublished($batch);
+				}, $this->retryFirst, fn() => $this->units, $pinned, $this->preparedGoals, $this->goalTurn);
+			} catch (Exception $exception) {
+				$this->publishFailed($exception, $rethrow);
+			} finally {
+				$this->mainBatchPublishing = false;
+			}
+			return;
+		}
+
 		if ($this->hasSwitchbacks && !$nested && !$this->publishEarlierSwitchbackUnits($rethrow)) {
 			return;
 		}
@@ -2089,6 +2131,7 @@ class Context {
 
 		$this->mainBatchPublishing = true;
 		try {
+			$snapshot = clone $event;
 			$this->eventHandler->publish($event);
 		}
 		catch (Exception $exception) {
@@ -2099,9 +2142,54 @@ class Context {
 			$this->mainBatchPublishing = false;
 		}
 
-		// Remove only the submitted snapshot: callbacks may have queued more work during this send.
-		if ($this->hasSwitchbacks && (!$this->switchbackPublishing
-			|| !self::sameQueue($event->exposures, $this->exposures) || !self::sameQueue($event->goals, $this->achievements))) {
+		$this->removePublished($snapshot);
+		$this->logPublished($event);
+	}
+
+	private function publishGroups(): array {
+		$main = $this->buildPublishEvent();
+		$groups = [];
+		$pinned = [];
+		if ($this->goalTurn && $main->exposures) {
+			foreach ($main->goals as $index => $goal) {
+				if (!isset($this->deferredEvents[spl_object_id($goal)])) {
+					$first = clone $main;
+					$first->exposures = [];
+					$first->goals = array_splice($main->goals, $index, 1);
+					$groups[] = $first;
+					break;
+				}
+			}
+		}
+		if ($this->hasSwitchbacks) {
+			foreach ($this->exposureAssignments as $index => $assignment) {
+				if (!$this->publishedEarlier($index)) {
+					continue;
+				}
+				$pinned[spl_object_id($main->exposures[$index])] = true;
+				$units = $assignment->switchback->units;
+				if ($units === $this->units) {
+					continue;
+				}
+				$key = serialize($units);
+				if (!isset($groups[$key])) {
+					$groups[$key] = new PublishEvent();
+					$groups[$key]->setUnits($units);
+					$groups[$key]->setAttributes($this->attributes);
+				}
+				$groups[$key]->exposures[] = $main->exposures[$index];
+				unset($main->exposures[$index]);
+			}
+			$main->exposures = array_values($main->exposures);
+		}
+		if ($main->exposures || $main->goals) {
+			$groups[] = $main;
+		}
+		return [$groups, $pinned];
+	}
+
+	private function removePublished(PublishEvent $event): void {
+		if ($event->exposures !== $this->exposures || $event->goals !== $this->achievements) {
 			$sent = [];
 			foreach ($event->exposures as $exposure) {
 				$sent[spl_object_id($exposure)] = true;
@@ -2124,16 +2212,6 @@ class Context {
 			$this->achievements = [];
 			$this->pendingCount = 0;
 		}
-
-		$this->logPublished($event);
-	}
-
-	/**
-	 * Whether the queue still holds exactly the sent batch. During a switchback publish's main send a nested publish
-	 * sends nothing (that publish owns the drain), so the queue can only have grown: an equal count means it did not.
-	 */
-	private static function sameQueue(array $sent, array $queue): bool {
-		return count($sent) === count($queue);
 	}
 
 	/** Keeps the queued events for a retry, capped, and re-throws when $rethrow is true (close()). */
@@ -2210,6 +2288,11 @@ class Context {
 			$this->achievements = array_slice($this->achievements, $droppedGoals);
 		}
 
+		if ($this->deferredEvents || $this->preparedGoals) {
+			$remaining = array_flip(array_map('spl_object_id', array_merge($this->exposures, $this->achievements)));
+			$this->deferredEvents = array_intersect_key($this->deferredEvents, $remaining);
+			$this->preparedGoals = array_intersect_key($this->preparedGoals, $remaining);
+		}
 		$dropped = $droppedExposures + $droppedGoals;
 		$this->pendingCount -= $dropped;
 
@@ -2416,7 +2499,17 @@ class Context {
 		if ($this->isClosed()) {
 			return;
 		}
+		if ($this->notifyingClose) {
+			$this->nestedCloseRequested = true;
+			return;
+		}
 
+		if ($this->mainBatchPublishing && $this->eventHandler instanceof BatchPublisher) {
+			$this->closeDeferred = true;
+			return;
+		}
+		$this->retryFirst = false;
+		$this->recoveryAttempts = null;
 		if ($this->hasSwitchbacks) {
 			if ($this->switchbackPublishing || $this->mainBatchPublishing) {
 				// From a callback: the running publish completes the close once its work is drained.
@@ -2438,6 +2531,12 @@ class Context {
 			if ($this->getPendingCount() > 0) {
 				$this->flushEvents(true);
 			}
+			if ($this->pendingCount && !$this->hasSwitchbacks && $this->eventHandler instanceof BatchPublisher) {
+				$this->flushEvents(true);
+				if ($this->pendingCount) {
+					return;
+				}
+			}
 			// The send's handler refreshed in the first switchback: finish through the switchback publisher.
 			if ($this->hasSwitchbacks) {
 				$this->flushSwitchbackEvents(true, true);
@@ -2448,8 +2547,35 @@ class Context {
 			$this->finalizing = false;
 		}
 
-		$this->logEvent(ContextEventLoggerEvent::Close, null);
-		$this->closed = true;
+		$this->notifyingClose = true;
+		try {
+			$goalsBeforeClose = $this->achievements;
+			$exposuresBeforeClose = $this->exposures;
+			$this->notifyCloseOnce();
+			$queuedDuringClose = $this->achievements !== $goalsBeforeClose || $this->exposures !== $exposuresBeforeClose;
+			if ($this->pendingCount && ($this->nestedCloseRequested || $queuedDuringClose)) {
+				$this->closeDeferred = true;
+				if (!isset($this->eventHandler)) {
+					return;
+				}
+				$this->flushEvents(true);
+				if ($this->pendingCount) {
+					return;
+				}
+			}
+			$this->closeDeferred = false;
+			$this->closed = true;
+		} finally {
+			$this->notifyingClose = false;
+			$this->nestedCloseRequested = false;
+		}
+	}
+
+	private function notifyCloseOnce(): void {
+		if (!$this->closeNotified) {
+			$this->logEvent(ContextEventLoggerEvent::Close, null);
+			$this->closeNotified = true;
+		}
 	}
 
 }

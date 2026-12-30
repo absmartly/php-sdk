@@ -457,7 +457,17 @@ Sometimes it is necessary to ensure all events have been published to the A/B Sm
 $context->publish();
 ```
 
-If the collector cannot be reached, `publish()` does not throw: the error is logged (as an `Error` event when an event logger is set) and the events stay queued. A failed `close()` throws the publish error and leaves the context open with its events queued; calling `close()` again retries them, and `Close` is emitted only once a close succeeds. The retained queue is capped (oldest events are dropped with an `Error` log).
+If the collector cannot be reached, `publish()` logs an `Error` event when an event logger is set and keeps the events queued. A failed `close()` throws the publish error and leaves the context open with its events queued. Calling `close()` again retries them. The retained queue is capped (oldest events are dropped with an `Error` log).
+
+If a `Close` callback queues more events in a context without switchbacks, the SDK makes one extra pass to send them. If that pass fails or callbacks keep adding work, the context stays open. A later `publish()` or `close()` can finish the close without repeating the `Close` notification. If the callback runs during `Ready` before the publisher is available, the new events wait for that later call.
+
+The default publisher sends pending goals and exposures in sequence. Each request targets 9 MiB of encoded JSON and 9,000 messages. The SDK estimates the message count conservatively by multiplying the number of events by the number of units. An exposure may apply to fewer units. A single event can use up to 10 MiB and keeps all its units together, even above the message target. For example, a goal with 9,001 units goes in one request. The collector's default limit is 10,000 messages.
+
+The SDK splits a request on HTTP 413 and makes at most 32 more attempts in that flush. A rejected single event stays queued for retry, including when its unit count exceeds the collector's limit. Two consecutive single-event rejections stop recovery sooner. When both fresh and rejected events are waiting, successive publishes alternate between starting with fresh events and starting with the oldest retries. Successful batches leave the queue immediately, so retrying after a later failure sends only unconfirmed events.
+
+Keep goal properties unchanged until delivery. If metadata makes a goal too large, the SDK saves the measured value for retry. Once stored snapshots reach 10 MiB, it pauses new custom serializers and complex objects until earlier requests free space. The current batch and its lookahead can take the total above that threshold. The queue itself still counts toward PHP's memory limit.
+
+Ordinary goals can still go through while snapshot space is full. For these goals the SDK can keep a fingerprint of the encoded value and verify it on retry. If the properties change, the goal stays pending until the original value is available again or the retention cap evicts it. The SDK reports an error for pending goals. Delivery and eviction release the saved data.
 
 ### Finalizing
 
@@ -526,7 +536,7 @@ The data parameter depends on the type of event. Currently, the SDK logs the fol
 | `Error`    | `Context` receives an error                                 | `Throwable` object thrown                                   |
 | `Ready`    | `Context` turns ready                                       | `ContextData` object used to initialize the context         |
 | `Refresh`  | `Context->refresh()` method succeeds                        | `ContextData` used to refresh the context                   |
-| `Publish`  | `Context->publish()` method succeeds                        | `PublishEvent` data sent to the A/B Smartly event collector |
+| `Publish`  | Each batch the collector accepts                            | `PublishEvent` data sent to the A/B Smartly event collector |
 | `Exposure` | An exposure is queued (first `getTreatment()`/`getVariableValue()`) | `Exposure` data enqueued; sent to the collector on publish  |
 | `Goal`     | `Context->track()` method succeeds                          | `GoalAchievement` goal data enqueued for publishing         |
 | `Close`    | `Context->close()` method succeeds the first time           | `null`                                                      |

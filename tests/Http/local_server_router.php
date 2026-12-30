@@ -52,6 +52,11 @@ if ($method === 'GET' && $gzipTest === 'error-quotes-503') {
 	echo gzencode('HTTP Client returned an HTTP error 503: upstream');
 	return;
 }
+if ($method === 'PUT' && ($headers['x-application'] ?? '') === 'size-test' && count(json_decode($body)->goals) > 1) {
+	http_response_code(413);
+	echo '<html>Too large</html>';
+	return;
+}
 if ($method === 'PUT' && $gzipTest === 'put-gzip') {
 	// An unrequested coding on a publish response.
 	header('Content-Encoding: gzip');

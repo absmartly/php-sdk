@@ -3,6 +3,7 @@
 namespace ABSmartly\SDK\Client;
 
 use ABSmartly\SDK\Context\ContextData;
+use ABSmartly\SDK\Exception\HttpClientError;
 use ABSmartly\SDK\Http\HttpClientInterface;
 use ABSmartly\SDK\Http\AsyncHttpClientInterface;
 use ABSmartly\SDK\Http\HTTPClient;
@@ -108,6 +109,13 @@ class Client implements AsyncClientInterface {
 	public function publish(PublishEvent $publishEvent): void {
 		$data = $this->encode($publishEvent);
 		$this->httpClient->put($this->url, $this->query, $this->headers, $data);
+	}
+
+	public function publishBatch(string $data): void {
+		$response = $this->httpClient->put($this->url, $this->query, $this->headers, $data);
+		if (isset($response->status) && ($response->status < 200 || $response->status >= 300)) {
+			throw new HttpClientError('HTTP Client returned an HTTP error ' . $response->status, $response->status);
+		}
 	}
 
 	public function publishAsync(PublishEvent $publishEvent): PromiseInterface {

@@ -393,7 +393,8 @@ class ReactHttpClient implements AsyncHttpClientInterface {
 				sprintf('HTTP Client returned an HTTP error %d: Response Body: %s',
 					$response->status,
 					$response->content
-				)
+				),
+				$response->status === 413 ? 413 : 0
 			);
 		}
 

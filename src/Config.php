@@ -6,6 +6,7 @@ use ABSmartly\SDK\Client\Client;
 use ABSmartly\SDK\Context\AsyncContextDataProvider;
 use ABSmartly\SDK\Context\ContextDataProvider;
 use ABSmartly\SDK\Context\ContextPublisher;
+use ABSmartly\SDK\Context\BatchPublisher;
 use ABSmartly\SDK\Context\ContextEventHandler;
 use ABSmartly\SDK\Context\ContextEventLogger;
 
@@ -52,7 +53,9 @@ class Config {
 
 	public function getContextEventHandler(): ContextEventHandler {
 		if (!isset($this->contextEventHandler)) {
-			$this->contextEventHandler = new ContextPublisher($this->client);
+			$this->contextEventHandler = get_class($this->client) === Client::class
+				? new BatchPublisher($this->client)
+				: new ContextPublisher($this->client);
 		}
 
 		return $this->contextEventHandler;
