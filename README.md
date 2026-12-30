@@ -465,7 +465,9 @@ The default publisher sends pending goals and exposures in sequence. Each reques
 
 The SDK splits a request on HTTP 413 and makes at most 32 more attempts in that flush. A rejected single event stays queued for retry, including when its unit count exceeds the collector's limit. Two consecutive single-event rejections stop recovery sooner. When both fresh and rejected events are waiting, successive publishes alternate between starting with fresh events and starting with the oldest retries. Successful batches leave the queue immediately, so retrying after a later failure sends only unconfirmed events.
 
-When a goal fits only after its metadata shrinks, the SDK keeps the measured value for retry. It can reuse string storage for simple properties. Once saved JSON reaches 10 MiB, the SDK pauses before invoking more custom serializers and continues with goals it can safely copy. It revisits waiting goals when earlier requests free space. The current batch and its lookahead can take the total above that threshold. The queue itself still counts toward PHP's memory limit.
+Keep goal properties unchanged until delivery. If metadata makes a goal too large, the SDK saves the measured value for retry. Once stored snapshots reach 10 MiB, it pauses new custom serializers and complex objects until earlier requests free space. The current batch and its lookahead can take the total above that threshold. The queue itself still counts toward PHP's memory limit.
+
+Ordinary goals can still go through while snapshot space is full. For these goals the SDK can keep a fingerprint of the encoded value and verify it on retry. If the properties change, the goal stays pending until the original value is available again or the retention cap evicts it. The SDK reports an error for pending goals. Delivery and eviction release the saved data.
 
 ### Finalizing
 

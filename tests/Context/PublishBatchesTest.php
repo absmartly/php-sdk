@@ -324,6 +324,142 @@ class PublishBatchesTest extends TestCase {
 		self::assertSame(0, $context->pending());
 	}
 
+	public function testPlainGoalsStillProgressWhenTheRetryBudgetIsFull(): void {
+		$context = $this->context();
+		$context->setAttributeValue('metadata', str_repeat('m', 2 * 1024 * 1024));
+		foreach (['first', 'second'] as $name) {
+			$context->trackWithProperties($name, ['items' => [str_repeat('g', 8912896)]]);
+		}
+		$context->trackWithProperties('decimal', ['amount' => 19.99]);
+		$context->trackWithProperties('nested', ['items' => [(object) ['sku' => 'red']]]);
+		$context->trackWithProperties('wide', array_fill_keys(range('a', 'z'), 'x'));
+		$context->track('dto', new class {
+			public float $amount = 9.99;
+		});
+		$context->publish();
+		self::assertSame([['decimal', 'nested', 'wide', 'dto']], $this->requests);
+		self::assertSame(2, $context->pending());
+		$context->trackWithProperties('fresh', ['amount' => 10.5]);
+		$context->publish();
+		self::assertSame(['fresh'], $this->requests[1]);
+		self::assertSame(2, $context->pending());
+	}
+
+	public function testReusingMutablePropertiesDoesNotRetainEveryPreviousString(): void {
+		$context = $this->context();
+		$metadata = (object) ['value' => str_repeat('m', 2 * 1024 * 1024)];
+		$context->setAttributeValue('metadata', $metadata);
+		$properties = new \stdClass();
+		$before = memory_get_usage();
+		for ($i = 0; $i < 6; ++$i) {
+			$properties->value = str_repeat(chr(97 + $i), 9 * 1024 * 1024);
+			$context->track("goal$i", $properties);
+			$context->publish();
+			self::assertSame($i + 1, $context->pending());
+			self::assertLessThan(35 * 1024 * 1024, memory_get_usage() - $before);
+		}
+		self::assertSame([], $this->requests);
+		$metadata->value = 'short';
+		$received = [];
+		$this->onSend = static function ($data) use (&$received) {
+			$goal = $data['goals'][0];
+			$received[$goal['name']] = $goal['properties']['value'][0];
+		};
+		try {
+			$context->close();
+			self::fail('A changed property must not replace a measured value');
+		} catch (PublishTooLarge $error) {
+			self::assertStringContainsString('original property values', $error->getMessage());
+		}
+		ksort($received);
+		self::assertSame(['goal0' => 'a', 'goal1' => 'b', 'goal5' => 'f'], $received);
+		self::assertSame(3, $context->pending());
+		foreach (['c', 'd', 'e'] as $letter) {
+			$properties->value = str_repeat($letter, 9 * 1024 * 1024);
+			$context->publish();
+		}
+		ksort($received);
+		self::assertSame(range('a', 'f'), array_values($received));
+		self::assertSame(0, $context->pending());
+	}
+
+	public function testPausedSerializersDoNotConsumeHttpRetries(): void {
+		$context = $this->context();
+		$context->setAttributeValue('metadata', str_repeat('m', 2 * 1024 * 1024));
+		foreach (['first', 'second'] as $name) {
+			$context->trackWithProperties($name, ['items' => [str_repeat('g', 8912896)]]);
+		}
+		$waiting = new class implements \JsonSerializable {
+			public int $calls = 0;
+			public function jsonSerialize(): array {
+				++$this->calls;
+				return [];
+			}
+		};
+		$context->track('bad');
+		for ($i = 0; $i < 40; ++$i) {
+			$context->track("waiting$i", (object) ['items' => [$waiting]]);
+		}
+		$context->track('good');
+		$this->statuses = [413, 200];
+		$context->publish();
+		self::assertSame([['bad'], ['good']], $this->requests);
+		self::assertSame(43, $context->pending());
+		self::assertSame(0, $waiting->calls);
+	}
+
+	public function testGoalThatCannotFitEvenAnEmptyEnvelopeDoesNotBlockAnotherSerializer(): void {
+		$context = $this->context();
+		$goal = new class implements \JsonSerializable {
+			public int $bytes = 0;
+			public function jsonSerialize(): array {
+				return ['value' => str_repeat('x', $this->bytes)];
+			}
+		};
+		$waiting = clone $goal;
+		$empty = ['name' => 'exact', 'achievedAt' => self::$ANCHOR, 'properties' => ['value' => '']];
+		$goal->bytes = 10 * 1024 * 1024 - strlen(json_encode($empty));
+		$context->track('exact', $goal);
+		$context->track('waiting', $waiting);
+		$context->publish();
+		self::assertSame([['waiting']], $this->requests);
+		self::assertSame(1, $context->pending());
+	}
+
+	public function testFullRetryBudgetDoesNotRebuildMetadataForPostponedGoals(): void {
+		$context = $this->context();
+		$payload = new class implements \JsonSerializable {
+			public int $calls = 0;
+			public int $bytes = 0;
+			public function jsonSerialize(): array {
+				++$this->calls;
+				return ['value' => str_repeat('x', $this->bytes)];
+			}
+		};
+		$metadata = clone $payload;
+		$waiting = clone $payload;
+		$metadata->bytes = 6 * 1024 * 1024;
+		$context->setAttributeValue('metadata', $metadata);
+		$metadata->calls = 0;
+		$empty = ['name' => 'exact', 'achievedAt' => self::$ANCHOR, 'properties' => ['value' => '']];
+		$payload->bytes = 5 * 1024 * 1024 - strlen(json_encode($empty));
+		$context->track('exact', $payload);
+		$context->track('exact', $payload);
+		$context->track('waiting', $waiting);
+		$context->publish();
+		self::assertSame(1, $metadata->calls);
+		self::assertSame(2, $payload->calls);
+		self::assertSame(0, $waiting->calls);
+		self::assertSame(3, $context->pending());
+		self::assertSame([], $this->requests);
+		$metadata->bytes = 0;
+		$context->close();
+		self::assertSame([['exact'], ['exact'], ['waiting']], $this->requests);
+		self::assertSame(2, $payload->calls);
+		self::assertSame(1, $waiting->calls);
+		self::assertSame(0, $context->pending());
+	}
+
 	public function testOversizedLookaheadRetainsNoPayloadAndIsClearedOnEviction(): void {
 		$context = $this->context();
 		$context->maxRetainedEvents = 1;
