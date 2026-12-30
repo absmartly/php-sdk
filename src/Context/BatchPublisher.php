@@ -57,7 +57,10 @@ final class BatchPublisher extends ContextPublisher {
 	}
 
 	public function send(array $events, array &$deferred, ?int &$attempts, callable $accepted, bool &$retryFirst,
-		callable $currentUnits, array $pinned, array &$preparedGoals): void {
+		callable $currentUnits, array $pinned, array &$preparedGoals, bool &$goalTurn): void {
+		$resuming = $goalTurn;
+		$goalTurn = false;
+		$sent = 0;
 		$remoteFailure = null;
 		$failure = null;
 		$rejected = 0;
@@ -69,6 +72,7 @@ final class BatchPublisher extends ContextPublisher {
 			while ($remaining > 0) {
 				if ($attempts !== null) {
 					if ($attempts >= 32) {
+						$goalTurn = true;
 						throw new HttpClientError('Publish retry limit reached after HTTP 413', 413, $remoteFailure);
 					}
 					++$attempts;
@@ -87,7 +91,7 @@ final class BatchPublisher extends ContextPublisher {
 							throw $error;
 						}
 						$remoteFailure = $error;
-						$attempts ??= 0;
+						$attempts ??= $resuming ? $sent : 0;
 					}
 					if ($size > 1) {
 						$action = 'split';
@@ -111,6 +115,7 @@ final class BatchPublisher extends ContextPublisher {
 					$retryFirst = false;
 				}
 				$accepted($batch);
+				++$sent;
 				$remaining -= $size;
 				$action = $reset ? 'reset' : 'grow';
 			}

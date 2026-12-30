@@ -449,6 +449,37 @@ class PublishBatchesTest extends TestCase {
 		self::assertSame(0, $context->pending());
 	}
 
+	public function testSplitGoalBytesAreNotReusedForNewGoals(): void {
+		$context = $this->context();
+		$this->statuses = [413];
+		$context->track('a');
+		$context->track('b');
+		$context->publish();
+		foreach (range('c', 'p') as $name) {
+			$context->track($name);
+		}
+		$context->publish();
+		self::assertSame([['a', 'b'], ['a'], ['b'], range('c', 'p')], $this->requests);
+		self::assertSame(0, $context->pending());
+	}
+
+	public function testEvictedGoalBytesAreNotReusedForNewGoals(): void {
+		$context = $this->context();
+		$context->maxRetainedEvents = 1;
+		$this->statuses = [413, 500];
+		foreach (range('a', 'h') as $name) {
+			$context->track($name);
+		}
+		$context->publish();
+		self::assertSame(1, $context->pending());
+		foreach (range('i', 'z') as $name) {
+			$context->track($name);
+		}
+		$context->publish();
+		self::assertSame(range('h', 'z'), end($this->requests));
+		self::assertSame(0, $context->pending());
+	}
+
 	public function testRetriesRecoveredGoalDespiteTwoRejectedExposures(): void {
 		$context = $this->context();
 		$this->statuses = [413, 413, 413, 413];
@@ -585,6 +616,69 @@ class PublishBatchesTest extends TestCase {
 		$sent[] = end($this->requests);
 		self::assertSame(array_map('strval', range(0, 99)), array_merge(...array_values($sent)));
 		self::assertSame(0, $context->pending());
+	}
+
+	public function testWaitingGoalGetsATurnAfterExposuresExhaustRecovery(): void {
+		$context = $this->context();
+		$accepted = [];
+		$this->onSend = function () use (&$accepted) {
+			$batch = end($this->requests);
+			$this->statuses[] = count($batch) === 1 ? 200 : 413;
+			if (count($batch) === 1) {
+				$accepted[] = $batch[0];
+			}
+		};
+		$context->track('waiting');
+		$expected = ['waiting'];
+		for ($round = 0; $round < 6; ++$round) {
+			for ($i = 0; $i < 63; ++$i) {
+				$name = "exposure-$round-$i";
+				$context->getTreatment($name);
+				$expected[] = $name;
+			}
+			$before = count($this->requests);
+			$context->publish();
+			self::assertLessThanOrEqual(33, count($this->requests) - $before);
+			if ($round === 0) {
+				self::assertSame(array_merge(array_slice($expected, 1), ['waiting']), $this->requests[0]);
+				self::assertNotContains('waiting', $accepted);
+			} else {
+				self::assertContains('waiting', $accepted);
+			}
+			self::assertSame(count($expected) - count($accepted), $context->pending());
+		}
+		$this->onSend = null;
+		$context->close();
+		$accepted = array_merge($accepted, end($this->requests));
+		sort($expected);
+		sort($accepted);
+		self::assertSame($expected, $accepted);
+		self::assertSame(0, $context->pending());
+	}
+
+	public function testGoalTurnPreservesTheOldestRetryAndSwitchbackUnits(): void {
+		$experiment = self::switchback(2);
+		$experiment->switchbackClusters = self::clusters('user_id', 'user_store', self::$UNIT_TYPE, self::$CLUSTER_PATH);
+		$context = $this->context(null, null, self::dataOf($experiment));
+		$context->setAttributeValues([self::$CLUSTER_PATH => self::$CLUSTER_KEY, 'user_store' => 'Faro']);
+		$this->statuses = [413];
+		$context->track('deferred');
+		$context->publish();
+		$this->onSend = function () {
+			$this->statuses[] = count(end($this->requests)) === 1 ? 200 : 413;
+		};
+		$context->track('waiting');
+		for ($i = 0; $i < 63; ++$i) {
+			$context->getTreatment("exposure-$i");
+		}
+		$context->publish();
+		$context->getTreatment('exp_sb');
+		$context->setUnit('user_id', 'u1');
+		$before = count($this->requests);
+		$context->publish();
+		self::assertLessThanOrEqual(33, count($this->requests) - $before);
+		self::assertSame([['deferred'], ['waiting'], ['exp_sb']], array_slice($this->requests, $before, 3));
+		self::assertSame([['store_id', 'user_id'], ['store_id', 'user_id'], ['store_id']], array_slice($this->unitTypes, $before, 3));
 	}
 
 	public function testRecoveryLimitStopsBeforeSerializingTheNextGoal(): void {

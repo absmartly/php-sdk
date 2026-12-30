@@ -98,6 +98,7 @@ class Context {
 	private array $deferredEvents = [];
 	private array $preparedGoals = [];
 	private bool $retryFirst = false;
+	private bool $goalTurn = false;
 	private ?int $recoveryAttempts = null;
 	private bool $switchbackPublishFailed = false;
 	private array $achievements = [];
@@ -2094,7 +2095,7 @@ class Context {
 				$this->eventHandler->send($groups, $this->deferredEvents, $this->recoveryAttempts, function (PublishEvent $batch) {
 					$this->removePublished($batch);
 					$this->logPublished($batch);
-				}, $this->retryFirst, fn() => $this->units, $pinned, $this->preparedGoals);
+				}, $this->retryFirst, fn() => $this->units, $pinned, $this->preparedGoals, $this->goalTurn);
 			} catch (Exception $exception) {
 				$this->publishFailed($exception, $rethrow);
 			} finally {
@@ -2147,6 +2148,17 @@ class Context {
 		$main = $this->buildPublishEvent();
 		$groups = [];
 		$pinned = [];
+		if ($this->goalTurn && $main->exposures) {
+			foreach ($main->goals as $index => $goal) {
+				if (!isset($this->deferredEvents[spl_object_id($goal)])) {
+					$first = clone $main;
+					$first->exposures = [];
+					$first->goals = array_splice($main->goals, $index, 1);
+					$groups[] = $first;
+					break;
+				}
+			}
+		}
 		if ($this->hasSwitchbacks) {
 			foreach ($this->exposureAssignments as $index => $assignment) {
 				if (!$this->publishedEarlier($index)) {
