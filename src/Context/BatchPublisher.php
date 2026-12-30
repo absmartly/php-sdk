@@ -57,18 +57,24 @@ final class BatchPublisher extends ContextPublisher {
 	}
 
 	public function send(array $events, array &$deferred, ?int &$attempts, callable $accepted, bool &$retryFirst,
-		?callable $currentUnits = null, array $pinned = []): void {
+		callable $currentUnits, array $pinned, array &$preparedGoals): void {
 		$remoteFailure = null;
 		$failure = null;
 		$rejected = 0;
 		$round = $deferred ? max($deferred) + 1 : 1;
 		foreach ($this->ordered($events, $deferred, $retryFirst) as $event) {
-			$batches = $this->batches($event, $currentUnits, $pinned);
-			while ($entry = $batches->current()) {
-				[$batch, $wire] = $entry;
-				if ($attempts !== null && $attempts++ >= 32) {
-					throw $remoteFailure ?? new HttpClientError('Publish retry limit reached after HTTP 413', 413);
+			$batches = $this->batches($event, $currentUnits, $pinned, $preparedGoals);
+			$remaining = count($event->exposures) + count($event->goals);
+			$action = null;
+			while ($remaining > 0) {
+				if ($attempts !== null) {
+					if ($attempts >= 32) {
+						throw new HttpClientError('Publish retry limit reached after HTTP 413', 413, $remoteFailure);
+					}
+					++$attempts;
 				}
+				[$batch, $wire] = $action === null ? $batches->current() : $batches->send($action);
+				$size = count($batch->goals) + count($batch->exposures);
 				try {
 					if ($wire === null) {
 						throw new PublishTooLarge('Publish event exceeds the collector size limit');
@@ -83,8 +89,8 @@ final class BatchPublisher extends ContextPublisher {
 						$remoteFailure = $error;
 						$attempts ??= 0;
 					}
-					if (count($batch->goals) + count($batch->exposures) > 1) {
-						$batches->send('split');
+					if ($size > 1) {
+						$action = 'split';
 						continue;
 					}
 					$failure = $error;
@@ -92,7 +98,8 @@ final class BatchPublisher extends ContextPublisher {
 					if (!$error instanceof PublishTooLarge && ++$rejected >= 2) {
 						throw $error;
 					}
-					$batches->send('skip');
+					--$remaining;
+					$action = 'skip';
 					continue;
 				}
 				$reset = $rejected > 0;
@@ -104,7 +111,8 @@ final class BatchPublisher extends ContextPublisher {
 					$retryFirst = false;
 				}
 				$accepted($batch);
-				$batches->send($reset ? 'reset' : 'grow');
+				$remaining -= $size;
+				$action = $reset ? 'reset' : 'grow';
 			}
 		}
 		if ($failure !== null) {
@@ -112,7 +120,7 @@ final class BatchPublisher extends ContextPublisher {
 		}
 	}
 
-	private function batches(PublishEvent $event, ?callable $currentUnits, array $pinned): \Generator {
+	private function batches(PublishEvent $event, callable $currentUnits, array $pinned, array &$preparedGoals): \Generator {
 		$snapshot = clone $event;
 		$snapshot->goals = $snapshot->exposures = [];
 		$envelope = $snapshot->jsonSerialize();
@@ -127,7 +135,7 @@ final class BatchPublisher extends ContextPublisher {
 		$isPinned = static fn($i) => $i < $exposures && isset($pinned[spl_object_id($event->exposures[$i])]);
 		$encoded = [];
 		for ($start = 0; $start < $total; $start = $end) {
-			$units = $currentUnits ? $currentUnits() : [];
+			$units = $currentUnits();
 			$changed = count($units) > $originalCount;
 			$useSnapshot = $changed && $isPinned($start);
 			$count = $changed && !$useSnapshot ? count($units) : $originalCount;
@@ -161,7 +169,7 @@ final class BatchPublisher extends ContextPublisher {
 				$isExposure = $end < $exposures;
 				$item = $isExposure ? $event->exposures[$end] : $event->goals[$end - $exposures];
 				$separator = $end === $start || $end === $exposures ? ($isExposure ? ',"exposures":[]' : ',"goals":[]') : ',';
-				$encoded[$end] ??= json_encode((object) (array) $item, JSON_THROW_ON_ERROR, 510);
+				$encoded[$end] ??= $preparedGoals[spl_object_id($item)] ?? json_encode((object) (array) $item, JSON_THROW_ON_ERROR, 510);
 				$next = $bytes + strlen($separator) + strlen($encoded[$end]);
 				if ($end > $start && $next > PublishTooLarge::TARGET_BYTES) {
 					break;
@@ -169,7 +177,7 @@ final class BatchPublisher extends ContextPublisher {
 				$bytes = $next;
 				++$end;
 			}
-			if ($currentUnits && count($currentUnits()) !== count($units)) {
+			if (count($currentUnits()) !== count($units)) {
 				$end = $start;
 				continue;
 			}
@@ -186,6 +194,12 @@ final class BatchPublisher extends ContextPublisher {
 					$wire .= ',"exposures":[' . implode(',', array_slice($encoded, 0, count($batch->exposures))) . ']';
 				}
 				$wire .= '}';
+			}
+			foreach ($batch->goals as $goal) {
+				unset($preparedGoals[spl_object_id($goal)]);
+			}
+			for ($i = max($end, $exposures); isset($encoded[$i]); ++$i) {
+				$preparedGoals[spl_object_id($event->goals[$i - $exposures])] = $encoded[$i];
 			}
 			$action = yield [$batch, $wire];
 			if ($action === 'split') {

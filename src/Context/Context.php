@@ -90,11 +90,13 @@ class Context {
 	private array $inFlightExposures = [];
 	/** A close() requested from a callback during a switchback publish, completed by that publish (or a later one). */
 	private bool $closeDeferred = false;
+	private bool $notifyingClose = false;
 	/** A switchback publish is running: nested publish()/close() calls leave the drain and its completion to it. */
 	private bool $switchbackPublishing = false;
 	private bool $mainBatchPublishing = false;
 	private bool $publishDeferred;
 	private array $deferredEvents = [];
+	private array $preparedGoals = [];
 	private bool $retryFirst = false;
 	private ?int $recoveryAttempts = null;
 	private bool $switchbackPublishFailed = false;
@@ -2047,7 +2049,7 @@ class Context {
 					return;
 				}
 			}
-			if (($closing || $this->closeDeferred) && $this->pendingCount === 0 && !$this->closed) {
+			if (($closing || $this->closeDeferred) && $this->pendingCount === 0 && !$this->closed && !$this->notifyingClose) {
 				// Seal before notifying Close: callbacks cannot accept work that would have no publisher.
 				$this->closed = true;
 				try {
@@ -2092,7 +2094,7 @@ class Context {
 				$this->eventHandler->send($groups, $this->deferredEvents, $this->recoveryAttempts, function (PublishEvent $batch) {
 					$this->removePublished($batch);
 					$this->logPublished($batch);
-				}, $this->retryFirst, fn() => $this->units, $pinned);
+				}, $this->retryFirst, fn() => $this->units, $pinned, $this->preparedGoals);
 			} catch (Exception $exception) {
 				$this->publishFailed($exception, $rethrow);
 			} finally {
@@ -2272,9 +2274,10 @@ class Context {
 			$this->achievements = array_slice($this->achievements, $droppedGoals);
 		}
 
-		if ($this->deferredEvents) {
-			$remaining = array_map('spl_object_id', array_merge($this->exposures, $this->achievements));
-			$this->deferredEvents = array_intersect_key($this->deferredEvents, array_flip($remaining));
+		if ($this->deferredEvents || $this->preparedGoals) {
+			$remaining = array_flip(array_map('spl_object_id', array_merge($this->exposures, $this->achievements)));
+			$this->deferredEvents = array_intersect_key($this->deferredEvents, $remaining);
+			$this->preparedGoals = array_intersect_key($this->preparedGoals, $remaining);
 		}
 		$dropped = $droppedExposures + $droppedGoals;
 		$this->pendingCount -= $dropped;
@@ -2479,7 +2482,7 @@ class Context {
 	 * it, after draining accepted work; a failure leaves the request and unsent events retryable.
 	 */
 	public function close(): void {
-		if ($this->isClosed()) {
+		if ($this->isClosed() || $this->notifyingClose) {
 			return;
 		}
 
@@ -2526,8 +2529,14 @@ class Context {
 			$this->finalizing = false;
 		}
 
-		$this->logEvent(ContextEventLoggerEvent::Close, null);
-		$this->closed = true;
+		$this->notifyingClose = true;
+		try {
+			$this->logEvent(ContextEventLoggerEvent::Close, null);
+			$this->closeDeferred = false;
+			$this->closed = true;
+		} finally {
+			$this->notifyingClose = false;
+		}
 	}
 
 }

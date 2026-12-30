@@ -9,9 +9,11 @@ use ABSmartly\SDK\Context\Context;
 use ABSmartly\SDK\Context\ContextConfig;
 use ABSmartly\SDK\Context\ContextData;
 use ABSmartly\SDK\Exception\HttpClientError;
+use ABSmartly\SDK\Exception\PublishTooLarge;
 use ABSmartly\SDK\Http\HttpClientInterface;
 use ABSmartly\SDK\Http\Response;
 use ABSmartly\SDK\SDK;
+use ABSmartly\SDK\Utils;
 use ABSmartly\SDK\Context\ContextEventLoggerCallback;
 use ABSmartly\SDK\Context\ContextPublisher;
 use ABSmartly\SDK\PublishEvent;
@@ -81,19 +83,25 @@ class PublishBatchesTest extends TestCase {
 
 	public function testKeepsAllUnitsOfASingleGoalAcrossTheFanoutTargetAndCollectorRejection(): void {
 		$context = $this->context();
+		$sent = [];
+		$this->onSend = static function ($data) use (&$sent) {
+			$sent[] = array_column($data['units'], 'uid', 'type');
+		};
 		$this->statuses = [200, 200, 413, 200];
 		foreach ([9000, 9001, 10001] as $count) {
 			for ($i = count($context->getUnits()); $i < $count; ++$i) {
-				$context->setUnit("unit$i", (string) $i);
+				$context->setUnit("unit$i", "id$i");
 			}
 			$context->track("goal$count");
 			$context->publish();
 			self::assertSame(array_keys($context->getUnits()), end($this->unitTypes));
+			self::assertSame(array_map([Utils::class, 'hashUnit'], $context->getUnits()), end($sent));
 			self::assertSame($count > 10000 ? 1 : 0, $context->pending());
 		}
 		$context->publish();
 		self::assertSame([['goal9000'], ['goal9001'], ['goal10001'], ['goal10001']], $this->requests);
 		self::assertSame($this->unitTypes[2], $this->unitTypes[3]);
+		self::assertSame($sent[2], $sent[3]);
 		self::assertSame(0, $context->pending());
 	}
 
@@ -134,6 +142,7 @@ class PublishBatchesTest extends TestCase {
 			$context->close();
 			self::fail('Expected a size rejection');
 		} catch (HttpClientError $error) {
+			self::assertInstanceOf(PublishTooLarge::class, $error);
 			self::assertFalse($context->isClosed());
 		}
 		self::assertSame(1, $context->pending());
@@ -578,6 +587,57 @@ class PublishBatchesTest extends TestCase {
 		self::assertSame(0, $context->pending());
 	}
 
+	public function testRecoveryLimitStopsBeforeSerializingTheNextGoal(): void {
+		$this->verifyRecoveryLimit(false);
+	}
+
+	public function testRecoveryLimitRetainsTheGoalMeasuredBeyondTheByteLimit(): void {
+		$this->verifyRecoveryLimit(true);
+	}
+
+	private function verifyRecoveryLimit(bool $byteLimit): void {
+		$failure = null;
+		$context = $this->context(static function ($type, $event) use (&$failure) {
+			if ($type === 'Error') {
+				$failure = $event;
+			}
+		});
+		for ($i = 2; $i < 4500; ++$i) {
+			$context->setUnit("unit$i", (string) $i);
+		}
+		for ($i = 0; $i < ($byteLimit ? 61 : 63); ++$i) {
+			$context->track((string) $i);
+		}
+		if ($byteLimit) {
+			$context->track('large', (object) ['payload' => str_repeat('x', 9 * 1024 * 1024)]);
+		}
+		$payload = new class implements \JsonSerializable {
+			public int $calls = 0;
+			public function jsonSerialize(): array {
+				return ++$this->calls === 1 ? ['value' => 123] : [];
+			}
+		};
+		$context->track('last', $payload);
+		$this->statuses = [413];
+		$context->publish();
+		self::assertCount(33, $this->requests);
+		self::assertSame(1, $context->pending());
+		self::assertSame($byteLimit ? 1 : 0, $payload->calls);
+		self::assertInstanceOf(HttpClientError::class, $failure);
+		self::assertSame('Publish retry limit reached after HTTP 413', $failure->getMessage());
+		self::assertSame(413, $failure->getPrevious()->getCode());
+		$properties = null;
+		$this->onSend = static function ($data) use (&$properties) {
+			$properties = $data['goals'][0]['properties'];
+		};
+		$context->close();
+		self::assertSame(['last'], $this->requests[33]);
+		self::assertSame(['value' => 123], $properties);
+		self::assertSame(1, $payload->calls);
+		self::assertSame(0, $context->pending());
+		self::assertTrue($context->isClosed());
+	}
+
 	public function testCustomPublisherCanRewriteAndSendALargeSnapshot(): void {
 		$context = $this->context(null, fn($client) => new class($client) extends ContextPublisher {
 			public function publish(PublishEvent $event): void {
@@ -608,6 +668,42 @@ class PublishBatchesTest extends TestCase {
 		self::assertSame(1, $context->pending());
 		$context->publish();
 		self::assertSame([['first'], ['late'], ['late']], $this->requests);
+		self::assertTrue($context->isClosed());
+	}
+
+	public function testDeferredCloseIsConsumedBeforeTheCloseLoggerPublishes(): void {
+		$closes = 0;
+		$context = $this->context(function ($type) use (&$context, &$closes) {
+			if ($type === 'Publish') {
+				$context->close();
+			}
+			if ($type === 'Close' && ++$closes <= 3) {
+				$context->publish();
+			}
+		});
+		$context->track('first');
+		$context->publish();
+		self::assertSame(1, $closes);
+		self::assertSame([['first']], $this->requests);
+		self::assertTrue($context->isClosed());
+	}
+
+	public function testDeferredCloseRetriesAfterTheCloseLoggerThrows(): void {
+		$closes = 0;
+		$context = $this->context(function ($type) use (&$context, &$closes) {
+			if ($type === 'Publish') {
+				$context->close();
+			}
+			if ($type === 'Close' && ++$closes === 1) {
+				throw new \RuntimeException('logger failed');
+			}
+		});
+		$context->track('first');
+		$context->publish();
+		self::assertFalse($context->isClosed());
+		$context->publish();
+		self::assertSame(2, $closes);
+		self::assertSame([['first']], $this->requests);
 		self::assertTrue($context->isClosed());
 	}
 
