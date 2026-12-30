@@ -12,6 +12,7 @@ use ABSmartly\SDK\Context\ContextEventLogger;
 use ABSmartly\SDK\Context\ContextEventLoggerEvent;
 use ABSmartly\SDK\Exception\HttpClientError;
 use ABSmartly\SDK\Exception\PublishTooLarge;
+use ABSmartly\SDK\Http\HTTPClient;
 use ABSmartly\SDK\Http\HttpClientInterface;
 use ABSmartly\SDK\Http\Response;
 use ABSmartly\SDK\SDK;
@@ -31,8 +32,13 @@ class PublishBatchesTest extends TestCase {
 	private $onSend;
 
 	private function context(?callable $logger = null, ?callable $publisher = null, ?ContextData $data = null): Context {
-		$http = $this->createMock(HttpClientInterface::class);
-		$http->method('put')->willReturnCallback(function ($url, $query, $headers, $body) {
+		$http = new class extends HTTPClient {
+			public $send;
+			public function put(string $url, array $query = [], array $headers = [], string $body = ''): Response {
+				return ($this->send)($body);
+			}
+		};
+		$http->send = function ($body) {
 			$this->sizes[] = strlen($body);
 			$data = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
 			$this->unitTypes[] = array_column($data['units'], 'type');
@@ -44,7 +50,7 @@ class PublishBatchesTest extends TestCase {
 			$response->status = array_shift($this->statuses) ?? 200;
 			$response->content = 'response mentioning 413';
 			return $response;
-		});
+		};
 		$client = new Client(new ClientConfig('https://example.com', 'key', 'website', 'production'), $http);
 		$config = (new ContextConfig())->setUnits($data ? [self::$UNIT_TYPE => self::$UID] : ['user' => '1', 'session' => '2']);
 		if ($logger) {
@@ -207,6 +213,115 @@ class PublishBatchesTest extends TestCase {
 		self::assertSame([true, true], $original);
 		self::assertSame(0, $context->pending());
 		self::assertTrue($context->isClosed());
+	}
+
+	public function testSharedGoalsDoNotRetainOneEncodedCopyPerRejection(): void {
+		$context = $this->context();
+		$metadata = (object) ['value' => str_repeat('m', 2 * 1024 * 1024)];
+		$context->setAttributeValue('metadata', $metadata);
+		$value = str_repeat('v', 9 * 1024 * 1024);
+		$payload = (object) ['value' => &$value];
+		for ($i = 0; $i < 14; ++$i) {
+			$context->track("goal$i", $payload);
+		}
+		$before = memory_get_usage();
+		try {
+			$context->close();
+			self::fail('Expected metadata to put the goals over the limit');
+		} catch (PublishTooLarge $error) {
+			self::assertFalse($context->isClosed());
+		}
+		unset($error);
+		self::assertSame([], $this->requests);
+		self::assertSame(14, $context->pending());
+		self::assertLessThan(30 * 1024 * 1024, memory_get_usage() - $before);
+		$value = 'changed';
+		$metadata->value = 'short';
+		$received = [];
+		$this->onSend = static function ($data) use (&$received) {
+			$goal = $data['goals'][0];
+			$received[$goal['name']] = strlen($goal['properties']['value']);
+		};
+		$context->close();
+		self::assertSame(array_map(fn($i) => "goal$i", range(0, 13)), array_keys($received));
+		self::assertSame(array_fill(0, 14, 9 * 1024 * 1024), array_values($received));
+		self::assertCount(14, $this->requests);
+		self::assertSame(0, $context->pending());
+	}
+
+	public function testEscapedSnapshotsStayBoundedBeforeRetentionEvictsOlderGoals(): void {
+		$atFailure = 0;
+		$context = $this->context(static function ($type) use (&$atFailure) {
+			if ($type === 'Error' && !$atFailure) {
+				$atFailure = memory_get_usage();
+			}
+		});
+		$context->maxRetainedEvents = 1;
+		$metadata = (object) ['value' => str_repeat('m', 2 * 1024 * 1024)];
+		$context->setAttributeValue('metadata', $metadata);
+		for ($i = 0; $i < 14; ++$i) {
+			$context->track("goal$i", (object) ['value' => str_repeat(chr(1), 1572864) . $i]);
+		}
+		$before = memory_get_usage();
+		$context->publish();
+		self::assertGreaterThan(0, $atFailure);
+		self::assertLessThan(40 * 1024 * 1024, $atFailure - $before);
+		self::assertSame([], $this->requests);
+		self::assertSame(1, $context->pending());
+		$metadata->value = 'short';
+		$received = null;
+		$this->onSend = static function ($data) use (&$received) {
+			$received = $data['goals'][0]['properties']['value'];
+		};
+		$context->close();
+		self::assertSame([['goal13']], $this->requests);
+		self::assertSame(str_repeat(chr(1), 1572864) . '13', $received);
+		self::assertSame(0, $context->pending());
+	}
+
+	public function testRetryBudgetPausesNewSerializersAndStillSendsSmallGoals(): void {
+		$context = $this->context();
+		$metadata = (object) ['value' => str_repeat('m', 2 * 1024 * 1024)];
+		$context->setAttributeValue('metadata', $metadata);
+		$payloads = [];
+		for ($i = 0; $i < 4; ++$i) {
+			$payloads[] = new class implements \JsonSerializable {
+				public int $calls = 0;
+				public function jsonSerialize(): array {
+					return ['value' => ++$this->calls === 1 ? str_repeat('g', 9 * 1024 * 1024) : 'changed'];
+				}
+			};
+			$context->track("large$i", $payloads[$i]);
+		}
+		$context->track('small');
+		$context->publish();
+		self::assertSame([['small']], $this->requests);
+		for ($attempt = 0; $attempt < 4; ++$attempt) {
+			$context->publish();
+			self::assertSame([1, 1, 0, 0], array_column($payloads, 'calls'));
+			self::assertSame(4, $context->pending());
+		}
+		$fresh = new class implements \JsonSerializable {
+			public int $calls = 0;
+			public function jsonSerialize(): array {
+				++$this->calls;
+				return ['value' => 'new'];
+			}
+		};
+		$context->track('fresh', $fresh);
+		$metadata->value = 'short';
+		$received = [];
+		$this->onSend = static function ($data) use (&$received) {
+			foreach ($data['goals'] as $goal) {
+				$received[$goal['name']] = strlen($goal['properties']['value']);
+			}
+		};
+		$context->close();
+		self::assertSame([['small'], ['large0'], ['large1'], ['large2'], ['large3'], ['fresh']], $this->requests);
+		self::assertSame(array_merge(array_fill(0, 4, 9 * 1024 * 1024), [3]), array_values($received));
+		self::assertSame([1, 1, 1, 1], array_column($payloads, 'calls'));
+		self::assertSame(1, $fresh->calls);
+		self::assertSame(0, $context->pending());
 	}
 
 	public function testOversizedLookaheadRetainsNoPayloadAndIsClearedOnEviction(): void {
@@ -933,7 +1048,6 @@ class PublishBatchesTest extends TestCase {
 			} elseif ($type === 'Close') {
 				$context->publish();
 				$context->track('audit');
-				$context->close();
 			}
 		}, fn($client) => new ContextPublisher($client));
 		$context->track('first');
@@ -941,6 +1055,25 @@ class PublishBatchesTest extends TestCase {
 		self::assertSame([['first'], ['late'], ['audit']], $this->requests);
 		self::assertSame(0, $context->pending());
 		self::assertTrue($context->isClosed());
+	}
+
+	public function testNestedCloseRequestDoesNotCarryOverToTheNextClose(): void {
+		$closes = 0;
+		$context = $this->context(function ($type) use (&$context, &$closes) {
+			if ($type === 'Publish') {
+				$context->track('late');
+			} elseif ($type === 'Close' && ++$closes === 1) {
+				$context->close();
+			}
+		}, fn($client) => new ContextPublisher($client));
+		$context->track('first');
+		$context->close();
+		self::assertFalse($context->isClosed());
+		self::assertSame([['first'], ['late']], $this->requests);
+		$context->close();
+		self::assertTrue($context->isClosed());
+		self::assertSame([['first'], ['late'], ['late']], $this->requests);
+		self::assertSame(1, $closes);
 	}
 
 	public function testCloseDuringPublishDrainsOnlyNewWorkAndKeepsFailuresRetryable(): void {

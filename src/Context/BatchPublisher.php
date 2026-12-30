@@ -11,6 +11,7 @@ use React\Http\Message\ResponseException;
 final class BatchPublisher extends ContextPublisher {
 	private const TARGET_MESSAGES = 9000;
 	private const OVERSIZED_GOAL = false;
+	private const MAX_SNAPSHOT_FIELDS = 16;
 
 	private Client $client;
 
@@ -57,15 +58,34 @@ final class BatchPublisher extends ContextPublisher {
 		}
 	}
 
+	private function withPostponedGoals(iterable $ordered, array &$postponed, int &$preparedBytes): iterable {
+		yield from $ordered;
+		if ($postponed && $preparedBytes < PublishTooLarge::MAX_BYTES) {
+			$retry = $postponed;
+			$postponed = [];
+			yield from $retry;
+		}
+	}
+
 	public function send(array $events, array &$deferred, ?int &$attempts, callable $accepted, bool &$retryFirst,
 		callable $currentUnits, array $pinned, array &$preparedGoals, bool &$goalTurn): void {
 		$sent = 0;
 		$remoteFailure = null;
 		$failure = null;
 		$rejected = 0;
+		$preparedBytes = 0;
+		foreach ($preparedGoals as $saved) {
+			if (is_string($saved)) {
+				$preparedBytes += strlen($saved);
+			}
+		}
+		unset($saved);
 		$round = $deferred ? max($deferred) + 1 : 1;
-		foreach ($this->ordered($events, $deferred, $retryFirst) as $event) {
-			$batches = $this->batches($event, $currentUnits, $pinned, $preparedGoals);
+		$postponed = [];
+		$ordered = $this->ordered($events, $deferred, $retryFirst);
+		foreach ($this->withPostponedGoals($ordered, $postponed, $preparedBytes) as $event) {
+			$waiting = null;
+			$batches = $this->batches($event, $currentUnits, $pinned, $preparedGoals, $preparedBytes);
 			$remaining = count($event->exposures) + count($event->goals);
 			$action = null;
 			while ($remaining > 0) {
@@ -78,6 +98,17 @@ final class BatchPublisher extends ContextPublisher {
 				}
 				[$batch, $wire] = $action === null ? $batches->current() : $batches->send($action);
 				$size = count($batch->goals) + count($batch->exposures);
+				if ($wire === false) {
+					if ($waiting === null) {
+						$waiting = clone $event;
+						$waiting->exposures = $waiting->goals = [];
+						$postponed[] = $waiting;
+					}
+					$waiting->goals[] = $batch->goals[0];
+					--$remaining;
+					$action = 'skip';
+					continue;
+				}
 				try {
 					if ($wire === null) {
 						throw new PublishTooLarge('Publish event exceeds the collector size limit');
@@ -109,6 +140,9 @@ final class BatchPublisher extends ContextPublisher {
 				$rejected = 0;
 				foreach (array_merge($batch->exposures, $batch->goals) as $item) {
 					$id = spl_object_id($item);
+					if (is_string($preparedGoals[$id] ?? null)) {
+						$preparedBytes -= strlen($preparedGoals[$id]);
+					}
 					unset($deferred[$id], $preparedGoals[$id]);
 				}
 				if (!$deferred) {
@@ -124,9 +158,59 @@ final class BatchPublisher extends ContextPublisher {
 		if ($failure !== null) {
 			throw $failure;
 		}
+		if ($postponed) {
+			throw new PublishTooLarge('Goal deferred until earlier retry snapshots are released');
+		}
 	}
 
-	private function batches(PublishEvent $event, callable $currentUnits, array $pinned, array &$preparedGoals): \Generator {
+	private static function scalarSnapshot(object $goal): ?object {
+		if (count((array) $goal) > self::MAX_SNAPSHOT_FIELDS) {
+			return null;
+		}
+		$copy = [];
+		foreach ($goal as $key => $value) {
+			if ($key === 'properties' && $value !== null) {
+				if (!is_object($value) || get_class($value) !== \stdClass::class || count((array) $value) > self::MAX_SNAPSHOT_FIELDS) {
+					return null;
+				}
+				$properties = [];
+				foreach ($value as $name => $property) {
+					if ($property !== null && (!is_scalar($property) || is_float($property))) {
+						return null;
+					}
+					$properties[$name] = $property;
+				}
+				$value = (object) $properties;
+			} elseif ($value !== null && (!is_scalar($value) || is_float($value))) {
+				return null;
+			}
+			$copy[$key] = $value;
+		}
+		return (object) $copy;
+	}
+
+	private static function encodeGoal(object $goal, array &$preparedGoals, bool $atBudget, ?int $available) {
+		$id = spl_object_id($goal);
+		if (isset($preparedGoals[$id])) {
+			$saved = $preparedGoals[$id];
+			return is_object($saved) ? json_encode($saved, JSON_THROW_ON_ERROR, 510) : $saved;
+		}
+
+		$copy = $atBudget || $available !== null ? self::scalarSnapshot($goal) : null;
+		if ($atBudget && $copy === null) {
+			return null;
+		}
+		$json = json_encode($copy ?? (object) (array) $goal, JSON_THROW_ON_ERROR, 510);
+		if (strlen($json) > PublishTooLarge::MAX_BYTES) {
+			return $preparedGoals[$id] = self::OVERSIZED_GOAL;
+		}
+		if ($copy !== null && ($atBudget || strlen($json) > $available)) {
+			$preparedGoals[$id] = $copy;
+		}
+		return $json;
+	}
+
+	private function batches(PublishEvent $event, callable $currentUnits, array $pinned, array &$preparedGoals, int &$preparedBytes): \Generator {
 		$snapshot = clone $event;
 		$snapshot->goals = $snapshot->exposures = [];
 		$envelope = $snapshot->jsonSerialize();
@@ -168,6 +252,7 @@ final class BatchPublisher extends ContextPublisher {
 			}
 			$end = $start;
 			$stop = min($total, $start + min($limit, $batchLimit));
+			$paused = false;
 			while ($end < $stop) {
 				if ($changed && $isPinned($end) !== $useSnapshot) {
 					break;
@@ -175,9 +260,18 @@ final class BatchPublisher extends ContextPublisher {
 				$isExposure = $end < $exposures;
 				$item = $isExposure ? $event->exposures[$end] : $event->goals[$end - $exposures];
 				$separator = $end === $start || $end === $exposures ? ($isExposure ? ',"exposures":[]' : ',"goals":[]') : ',';
-				$encoded[$end] ??= $preparedGoals[spl_object_id($item)] ?? json_encode((object) (array) $item, JSON_THROW_ON_ERROR, 510);
-				if (!$isExposure && ($encoded[$end] === self::OVERSIZED_GOAL || strlen($encoded[$end]) > PublishTooLarge::MAX_BYTES)) {
-					$encoded[$end] = self::OVERSIZED_GOAL;
+				$encoded[$end] ??= $isExposure ? json_encode((object) (array) $item, JSON_THROW_ON_ERROR, 510)
+					: self::encodeGoal($item, $preparedGoals, $preparedBytes >= PublishTooLarge::MAX_BYTES,
+						$end === $start ? PublishTooLarge::MAX_BYTES - $bytes - strlen($separator) : null);
+				if ($encoded[$end] === null) {
+					unset($encoded[$end]);
+					if ($end === $start) {
+						$paused = true;
+						++$end;
+					}
+					break;
+				}
+				if ($encoded[$end] === self::OVERSIZED_GOAL) {
 					$next = PublishTooLarge::MAX_BYTES + 1;
 				} else {
 					$next = $bytes + strlen($separator) + strlen($encoded[$end]);
@@ -198,8 +292,8 @@ final class BatchPublisher extends ContextPublisher {
 			$batch = clone $metadata;
 			$batch->exposures = array_slice($event->exposures, $start, $end - $start);
 			$batch->goals = array_slice($event->goals, max(0, $start - $exposures), max(0, $end - max($start, $exposures)));
-			$wire = null;
-			if ($bytes <= PublishTooLarge::MAX_BYTES) {
+			$wire = $paused ? false : null;
+			if (!$paused && $bytes <= PublishTooLarge::MAX_BYTES) {
 				$wire = $json;
 				if ($batch->goals) {
 					$wire .= ',"goals":[' . implode(',', array_slice($encoded, count($batch->exposures), count($batch->goals))) . ']';
@@ -211,7 +305,11 @@ final class BatchPublisher extends ContextPublisher {
 			}
 			$unsent = $wire === null ? $start : $end;
 			for ($i = max($unsent, $exposures); isset($encoded[$i]); ++$i) {
-				$preparedGoals[spl_object_id($event->goals[$i - $exposures])] = $encoded[$i];
+				$id = spl_object_id($event->goals[$i - $exposures]);
+				if (!isset($preparedGoals[$id])) {
+					$preparedGoals[$id] = $encoded[$i];
+					$preparedBytes += strlen($encoded[$i]);
+				}
 			}
 			$action = yield [$batch, $wire];
 			if ($action === 'split') {
