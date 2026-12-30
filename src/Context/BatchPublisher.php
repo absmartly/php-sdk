@@ -58,8 +58,6 @@ final class BatchPublisher extends ContextPublisher {
 
 	public function send(array $events, array &$deferred, ?int &$attempts, callable $accepted, bool &$retryFirst,
 		callable $currentUnits, array $pinned, array &$preparedGoals, bool &$goalTurn): void {
-		$resuming = $goalTurn;
-		$goalTurn = false;
 		$sent = 0;
 		$remoteFailure = null;
 		$failure = null;
@@ -91,7 +89,7 @@ final class BatchPublisher extends ContextPublisher {
 							throw $error;
 						}
 						$remoteFailure = $error;
-						$attempts ??= $resuming ? $sent : 0;
+						$attempts ??= $goalTurn ? $sent : 0;
 					}
 					if ($size > 1) {
 						$action = 'split';
@@ -120,6 +118,7 @@ final class BatchPublisher extends ContextPublisher {
 				$action = $reset ? 'reset' : 'grow';
 			}
 		}
+		$goalTurn = false;
 		if ($failure !== null) {
 			throw $failure;
 		}

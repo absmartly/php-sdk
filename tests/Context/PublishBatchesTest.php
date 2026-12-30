@@ -656,6 +656,62 @@ class PublishBatchesTest extends TestCase {
 		self::assertSame(0, $context->pending());
 	}
 
+	public function testRejectedRetriesCannotConsumeTheWaitingGoalsTurn(): void {
+		$context = $this->context();
+		$accepted = [];
+		$this->onSend = function () use (&$accepted) {
+			$batch = end($this->requests);
+			$ok = count($batch) === 1 && strpos($batch[0], 'bad') !== 0;
+			$this->statuses[] = $ok ? 200 : 413;
+			if ($ok) {
+				$accepted[] = $batch[0];
+			}
+		};
+		$context->track('bad1');
+		$context->track('bad2');
+		$context->publish();
+		$context->track('waiting');
+		for ($round = 0; $round < 3; ++$round) {
+			for ($i = 0; $i < 63; ++$i) {
+				$context->getTreatment("exposure-$round-$i");
+			}
+			$before = count($this->requests);
+			$context->publish();
+			self::assertLessThanOrEqual(33, count($this->requests) - $before);
+			if ($round === 1) {
+				self::assertSame([['bad1', 'bad2'], ['bad1'], ['bad2']], array_slice($this->requests, $before));
+			}
+		}
+		self::assertContains('waiting', $accepted);
+		self::assertSame(array_unique($accepted), $accepted);
+		self::assertSame(192 - count($accepted), $context->pending());
+	}
+
+	public function testOneGoalGetsATurnAndHealthyBatchingResumes(): void {
+		$context = $this->context();
+		$this->onSend = function () {
+			$this->statuses[] = count(end($this->requests)) === 1 ? 200 : 413;
+		};
+		for ($i = 0; $i < 63; ++$i) {
+			$context->getTreatment("exposure-$i");
+		}
+		foreach (['first', 'second', 'third'] as $name) {
+			$context->track($name);
+		}
+		$context->publish();
+		$before = count($this->requests);
+		$this->onSend = null;
+		$context->publish();
+		self::assertCount($before + 2, $this->requests);
+		self::assertSame(['first'], $this->requests[$before]);
+		self::assertSame(['second', 'third'], array_slice(end($this->requests), -2));
+		$context->getTreatment('new');
+		$context->track('fourth');
+		$context->publish();
+		self::assertSame(['new', 'fourth'], end($this->requests));
+		self::assertSame(0, $context->pending());
+	}
+
 	public function testGoalTurnPreservesTheOldestRetryAndSwitchbackUnits(): void {
 		$experiment = self::switchback(2);
 		$experiment->switchbackClusters = self::clusters('user_id', 'user_store', self::$UNIT_TYPE, self::$CLUSTER_PATH);
