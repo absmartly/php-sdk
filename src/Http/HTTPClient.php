@@ -224,7 +224,8 @@ class HTTPClient implements HttpClientInterface {
 					curl_getinfo($this->curlHandle, CURLINFO_HTTP_CODE),
 					curl_getinfo($this->curlHandle, CURLINFO_EFFECTIVE_URL),
 					$responseBody,
-				)
+				),
+				$http_status === 413 ? 413 : 0
 			);
 		}
 

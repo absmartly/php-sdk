@@ -91,6 +91,23 @@ class LocalServerIntegrationTest extends TestCase {
 		return array_map(static fn($l) => json_decode($l, true, 512, JSON_THROW_ON_ERROR), $lines);
 	}
 
+	public function testBothTransportsSplitAnHtml413(): void {
+		foreach ([new PlainHttpHTTPClient(), new ReactHttpClient(), new ReactHttpClient((new \React\Http\Browser())->withRejectErrorResponse(false))] as $transport) {
+			file_put_contents($this->logFile, '');
+			$config = new ClientConfig("http://127.0.0.1:{$this->port}", 'key', 'size-test', 'dev');
+			$sdk = new SDK(new Config(new Client($config, $transport)));
+			$context = $sdk->createContext((new ContextConfig())->setUnit('user_id', '123'));
+			$context->track('a');
+			$context->track('b');
+			$context->publish();
+			$requests = array_slice($this->recordedRequests(), 1);
+			self::assertSame([['a', 'b'], ['a'], ['b']], array_map(static function ($request) {
+				return array_column(json_decode($request['body'])->goals, 'name');
+			}, $requests));
+			self::assertSame(0, $context->pending());
+		}
+	}
+
 	public function testRealGetAndPutContext(): void {
 		$endpoint = "http://127.0.0.1:{$this->port}";
 

@@ -1988,12 +1988,15 @@ class Context {
 	}
 
 	public function flush(): void {
+		if ($this->mainBatchPublishing && $this->eventHandler instanceof BatchPublisher) {
+			return;
+		}
 		if (!$this->hasSwitchbacks) {
 			$this->switchbackPublishFailed = false;
 			$this->flushEvents(false);
 			// The send's handler refreshed in the first switchback and asked to close: finish that close here, unless the
 			// send failed, which leaves its batch and the close to the next publish(), as for switchback data.
-			if (!$this->hasSwitchbacks || !$this->closeDeferred || $this->switchbackPublishFailed) {
+			if (!$this->closeDeferred || $this->switchbackPublishFailed) {
 				return;
 			}
 		}
@@ -2089,6 +2092,13 @@ class Context {
 
 		$this->mainBatchPublishing = true;
 		try {
+			if ($this->eventHandler instanceof BatchPublisher) {
+				$this->eventHandler->send($event, function (PublishEvent $batch) {
+					$this->removePublished($batch);
+					$this->logPublished($batch);
+				});
+				return;
+			}
 			$this->eventHandler->publish($event);
 		}
 		catch (Exception $exception) {
@@ -2099,9 +2109,12 @@ class Context {
 			$this->mainBatchPublishing = false;
 		}
 
-		// Remove only the submitted snapshot: callbacks may have queued more work during this send.
-		if ($this->hasSwitchbacks && (!$this->switchbackPublishing
-			|| !self::sameQueue($event->exposures, $this->exposures) || !self::sameQueue($event->goals, $this->achievements))) {
+		$this->removePublished($event);
+		$this->logPublished($event);
+	}
+
+	private function removePublished(PublishEvent $event): void {
+		if ($event->exposures !== $this->exposures || $event->goals !== $this->achievements) {
 			$sent = [];
 			foreach ($event->exposures as $exposure) {
 				$sent[spl_object_id($exposure)] = true;
@@ -2124,16 +2137,6 @@ class Context {
 			$this->achievements = [];
 			$this->pendingCount = 0;
 		}
-
-		$this->logPublished($event);
-	}
-
-	/**
-	 * Whether the queue still holds exactly the sent batch. During a switchback publish's main send a nested publish
-	 * sends nothing (that publish owns the drain), so the queue can only have grown: an equal count means it did not.
-	 */
-	private static function sameQueue(array $sent, array $queue): bool {
-		return count($sent) === count($queue);
 	}
 
 	/** Keeps the queued events for a retry, capped, and re-throws when $rethrow is true (close()). */
@@ -2282,6 +2285,16 @@ class Context {
 			$outer = $this->inFlightExposures;
 			$this->inFlightExposures += $exposures;
 			try {
+				if ($this->eventHandler instanceof BatchPublisher) {
+					$this->eventHandler->send($event, function (PublishEvent $batch) {
+						foreach ($batch->exposures as $exposure) {
+							unset($this->inFlightExposures[spl_object_id($exposure)]);
+						}
+						$this->removePublished($batch);
+						$this->logPublished($batch);
+					});
+					continue;
+				}
 				$this->eventHandler->publish($event);
 			}
 			catch (Exception $exception) {
@@ -2417,7 +2430,7 @@ class Context {
 			return;
 		}
 
-		if ($this->hasSwitchbacks) {
+		if ($this->hasSwitchbacks || $this->eventHandler instanceof BatchPublisher) {
 			if ($this->switchbackPublishing || $this->mainBatchPublishing) {
 				// From a callback: the running publish completes the close once its work is drained.
 				$this->closeDeferred = true;
