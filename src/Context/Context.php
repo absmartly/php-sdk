@@ -2481,6 +2481,7 @@ class Context {
 			$this->closeDeferred = true;
 			return;
 		}
+		$this->retryFirst = false;
 		$this->recoveryAttempts = null;
 		if ($this->hasSwitchbacks) {
 			if ($this->switchbackPublishing || $this->mainBatchPublishing) {

@@ -26,14 +26,19 @@ final class BatchPublisher extends ContextPublisher {
 		$groups = [];
 		foreach ($events as $index => $event) {
 			foreach (['exposures', 'goals'] as $key) {
+				$byRound = [];
 				foreach ($event->$key as $item) {
-					$round = min($oldest + 1, $deferred[spl_object_id($item)] ?? 0);
+					$byRound[$deferred[spl_object_id($item)] ?? 0][] = $item;
+				}
+				ksort($byRound);
+				foreach ($byRound as $age => $items) {
+					$round = min($oldest + 1, $age);
 					if (!isset($groups[$round][$index])) {
 						$group = clone $event;
 						$group->exposures = $group->goals = [];
 						$groups[$round][$index] = $group;
 					}
-					$groups[$round][$index]->{$key}[] = $item;
+					array_push($groups[$round][$index]->$key, ...$items);
 				}
 			}
 		}

@@ -162,6 +162,48 @@ class PublishBatchesTest extends TestCase {
 		self::assertSame(0, $context->pending());
 	}
 
+	public function testMergedRetriesKeepNewRejectionsBehindOlderEvents(): void {
+		$context = $this->context();
+		$down = true;
+		$this->onSend = function () use (&$down) {
+			$this->statuses[] = $down || preg_grep('/^bad/', end($this->requests)) ? 413 : 200;
+		};
+		$context->track('bad1');
+		$context->track('bad2');
+		$context->publish();
+		for ($i = 0; $i < 100; ++$i) {
+			$context->track((string) $i);
+			$context->publish();
+		}
+		self::assertSame(102, $context->pending());
+		$down = false;
+		for ($i = 0; $i < 3; ++$i) {
+			$context->publish();
+		}
+		self::assertSame(2, $context->pending());
+	}
+
+	public function testCloseSendsNewGoalsBeforeRetryingPermanentRejections(): void {
+		$context = $this->context();
+		$this->onSend = function () {
+			$this->statuses[] = preg_grep('/^bad/', end($this->requests)) ? 413 : 200;
+		};
+		$context->track('bad1');
+		$context->track('bad2');
+		$context->track('first');
+		$context->publish();
+		$context->publish();
+		$context->track('last');
+		try {
+			$context->close();
+			self::fail('Expected the rejected goals to remain pending');
+		} catch (HttpClientError $error) {
+			self::assertSame(413, $error->getCode());
+		}
+		self::assertContains(['last'], $this->requests);
+		self::assertSame(2, $context->pending());
+	}
+
 	public function testOnlyAcknowledgesResponsesInTheSuccessRange(): void {
 		$context = $this->context();
 		$this->statuses = [300, 199, 299];
