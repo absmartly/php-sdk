@@ -12,19 +12,27 @@ use ABSmartly\SDK\Exception\HttpClientError;
 use ABSmartly\SDK\Http\HttpClientInterface;
 use ABSmartly\SDK\Http\Response;
 use ABSmartly\SDK\SDK;
+use ABSmartly\SDK\Context\ContextEventLoggerCallback;
+use ABSmartly\SDK\Context\ContextPublisher;
+use ABSmartly\SDK\PublishEvent;
 use PHPUnit\Framework\TestCase;
 
 class PublishBatchesTest extends TestCase {
+	use SwitchbackTestSupport;
+
 	private array $requests = [];
+	private array $unitTypes = [];
 	private array $sizes = [];
 	private array $statuses = [];
 	private $onSend;
 
-	private function context(): Context {
+	private function context(?callable $logger = null, ?callable $publisher = null, ?ContextData $data = null): Context {
 		$http = $this->createMock(HttpClientInterface::class);
 		$http->method('put')->willReturnCallback(function ($url, $query, $headers, $body) {
 			$this->sizes[] = strlen($body);
-			$this->requests[] = array_column(json_decode($body, true, 512, JSON_THROW_ON_ERROR)['goals'], 'name');
+			$data = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
+			$this->unitTypes[] = array_column($data['units'], 'type');
+			$this->requests[] = array_column(array_merge($data['exposures'] ?? [], $data['goals'] ?? []), 'name');
 			if ($this->onSend) {
 				($this->onSend)();
 			}
@@ -33,9 +41,16 @@ class PublishBatchesTest extends TestCase {
 			$response->content = 'response mentioning 413';
 			return $response;
 		});
-		$client = new Client(new ClientConfig('https://example.com', 'key', 'app', 'env'), $http);
-		$config = (new ContextConfig())->setUnits(['user' => '1', 'session' => '2']);
-		return (new SDK(new Config($client)))->createContextWithData($config, new ContextData());
+		$client = new Client(new ClientConfig('https://example.com', 'key', 'website', 'production'), $http);
+		$config = (new ContextConfig())->setUnits($data ? [self::$UNIT_TYPE => self::$UID] : ['user' => '1', 'session' => '2']);
+		if ($logger) {
+			$config->setEventLogger(new ContextEventLoggerCallback($logger));
+		}
+		$sdk = new Config($client);
+		if ($publisher) {
+			$sdk->setContextPublisher($publisher($client));
+		}
+		return (new SDK($sdk))->createContextWithData($config, $data ?? new ContextData());
 	}
 
 	public function testDrainsRetainedGoalsUsingEscapedJsonBytes(): void {
@@ -62,6 +77,35 @@ class PublishBatchesTest extends TestCase {
 		self::assertSame(array_merge(array_map('strval', range(0, 4500)), ['large']), array_merge(...$this->requests));
 		self::assertGreaterThan(9 * 1024 * 1024, $this->sizes[2]);
 		self::assertLessThanOrEqual(10 * 1024 * 1024, $this->sizes[2]);
+	}
+
+	public function testAcceptsExactByteLimits(): void {
+		$context = $this->context();
+		foreach ([2 => 9, 1 => 10] as $count => $mib) {
+			$limit = $mib * 1024 * 1024;
+			for ($i = 0; $i < $count; ++$i) {
+				$context->track('same', (object) ['payload' => '']);
+			}
+			$context->publish();
+			$context->track('same', (object) ['payload' => str_repeat('x', $limit - end($this->sizes))]);
+			if ($count === 2) {
+				$context->track('same', (object) ['payload' => '']);
+			}
+			$context->publish();
+			self::assertSame($limit, end($this->sizes));
+			self::assertSame(0, $context->pending());
+		}
+	}
+
+	public function testRetainsOnlyTheRejectedExposure(): void {
+		$context = $this->context();
+		$this->statuses = [413, 413, 200];
+		$context->getTreatment('missing');
+		$context->track('goal');
+		$context->publish();
+		self::assertSame(1, $context->pending());
+		$context->publish();
+		self::assertSame([['missing', 'goal'], ['missing'], ['goal'], ['missing']], $this->requests);
 	}
 
 	public function testOversizedGoalStaysPendingAndDoesNotBlockLaterGoals(): void {
@@ -101,7 +145,6 @@ class PublishBatchesTest extends TestCase {
 		$this->onSend = function () use ($context) {
 			$this->onSend = null;
 			$context->track('late');
-			$context->publish();
 		};
 		$context->track('first');
 		$context->publish();
@@ -123,7 +166,150 @@ class PublishBatchesTest extends TestCase {
 			$context->track($goal);
 		}
 		$context->publish();
-		self::assertSame([['a', 'c', 'd', 'e'], ['a', 'c'], ['a'], ['c']], array_slice($this->requests, 3));
+		self::assertSame([['c', 'd', 'e'], ['c', 'd'], ['c'], ['d']], array_slice($this->requests, 3));
 		self::assertSame(4, $context->pending());
+	}
+
+	public function testSwitchbackRetryKeepsItsEarlierUnitsWhileFreshGoalsAdvance(): void {
+		$experiment = self::switchback(2);
+		$experiment->switchbackClusters = self::clusters('user_id', 'user_store', self::$UNIT_TYPE, self::$CLUSTER_PATH);
+		$context = $this->context(null, null, self::dataOf($experiment));
+		$context->setAttributeValues([self::$CLUSTER_PATH => self::$CLUSTER_KEY, 'user_store' => 'Faro']);
+		$context->getTreatment('exp_sb');
+		$context->setUnit('user_id', 'u1');
+		$context->track('first');
+		$this->statuses = [413, 200];
+		$context->publish();
+		self::assertSame(1, $context->pending());
+		$context->track('second');
+		$context->publish();
+		self::assertSame([['exp_sb'], ['first'], ['second'], ['exp_sb']], $this->requests);
+		self::assertSame([['store_id'], ['store_id', 'user_id'], ['store_id', 'user_id'], ['store_id']], $this->unitTypes);
+		self::assertSame(0, $context->pending());
+	}
+
+	public function testAdvancesPastRetainedRejectionsOfBothKinds(): void {
+		$context = $this->context();
+		$sent = [];
+		$this->onSend = function () use (&$sent) {
+			$batch = end($this->requests);
+			$reject = array_intersect(['bad1', 'bad2'], $batch);
+			$this->statuses[] = $reject ? 413 : 200;
+			if (!$reject) {
+				$sent = array_merge($sent, $batch);
+			}
+		};
+		$context->getTreatment('bad1');
+		$context->getTreatment('ok1');
+		$context->track('bad2');
+		$context->track('ok2');
+		$context->publish();
+		$context->getTreatment('late1');
+		$context->track('late2');
+		$context->publish();
+		self::assertSame(['ok1', 'ok2', 'late1', 'late2'], $sent);
+		self::assertSame(2, $context->pending());
+	}
+
+	public function testGrowsBatchesAfterSplittingTwoLargeGoals(): void {
+		$context = $this->context();
+		$this->onSend = function () {
+			$this->statuses[] = end($this->sizes) > 1024 * 1024 ? 413 : 200;
+		};
+		$payload = (object) ['payload' => str_repeat('x', 600000)];
+		$context->track('a', $payload);
+		$context->track('b', $payload);
+		for ($i = 0; $i < 1000; ++$i) {
+			$context->track((string) $i);
+		}
+		$context->publish();
+		self::assertSame(0, $context->pending());
+		self::assertLessThan(30, count($this->requests));
+	}
+
+	public function testTwoRejectedGoalsDoNotStarveFreshWork(): void {
+		$published = [];
+		$context = $this->context(function ($type, $event) use (&$published) {
+			if ($type === 'Publish') {
+				$published[] = array_column($event->goals, 'name');
+			}
+		});
+		foreach (['bad1', 'bad2', 'good1', 'good2'] as $name) {
+			$context->track($name);
+		}
+		$this->statuses = [413, 413, 413, 413, 200, 413, 413, 413];
+		$context->publish();
+		$context->track('late');
+		$context->publish();
+		self::assertSame([['good1', 'good2', 'late']], $published);
+		self::assertSame(2, $context->pending());
+		$context->publish();
+		self::assertSame([['good1', 'good2', 'late'], ['bad1', 'bad2']], $published);
+		self::assertSame(0, $context->pending());
+	}
+
+	public function testResetsBatchSizeAfterOneRejectedGoal(): void {
+		$context = $this->context();
+		for ($i = 0; $i < 16; ++$i) {
+			$context->track((string) $i);
+		}
+		$this->statuses = array_fill(0, 5, 413);
+		$context->publish();
+		self::assertSame([16, 8, 4, 2, 1, 1, 14], array_map('count', $this->requests));
+		self::assertSame(1, $context->pending());
+	}
+
+	public function testLimitsAttemptsAfter413AndKeepsTheRemainder(): void {
+		$context = $this->context();
+		$this->onSend = function () {
+			$this->statuses[] = count(end($this->requests)) > 1 ? 413 : 200;
+		};
+		for ($i = 0; $i < 100; ++$i) {
+			$context->track((string) $i);
+		}
+		$context->publish();
+		self::assertCount(33, $this->requests);
+		$sent = array_filter($this->requests, fn($batch) => count($batch) === 1);
+		self::assertSame(100 - count($sent), $context->pending());
+		$this->onSend = null;
+		$context->publish();
+		$sent[] = end($this->requests);
+		self::assertSame(array_map('strval', range(0, 99)), array_merge(...array_values($sent)));
+		self::assertSame(0, $context->pending());
+	}
+
+	public function testCustomPublisherCanRewriteAndSendALargeSnapshot(): void {
+		$context = $this->context(null, fn($client) => new class($client) extends ContextPublisher {
+			public function publish(PublishEvent $event): void {
+				$event->goals = array_map(fn($goal) => (array) $goal, $event->goals);
+				parent::publish($event);
+			}
+		});
+		$payload = (object) ['payload' => str_repeat('x', 4750 * 1024)];
+		$context->track('one', $payload);
+		$context->track('two', $payload);
+		$context->publish();
+		$context->publish();
+		self::assertSame([['one', 'two']], $this->requests);
+		self::assertSame(0, $context->pending());
+	}
+
+	public function testLoggerMayPublishAndReadOnClose(): void {
+		$published = 0;
+		$context = $this->context(function ($type) use (&$context, &$published) {
+			if ($type === 'Publish' && ++$published === 1) {
+				$context->track('audit');
+				$context->publish();
+			}
+			if ($type === 'Close') {
+				$context->getTreatment('missing');
+			}
+		});
+		$context->track('first');
+		$context->publish();
+		self::assertSame([['first'], ['audit']], $this->requests);
+		self::assertSame(2, $published);
+		$context->close();
+		self::assertTrue($context->isClosed());
 	}
 }

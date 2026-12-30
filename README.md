@@ -459,6 +459,8 @@ $context->publish();
 
 If the collector cannot be reached, `publish()` does not throw: the error is logged (as an `Error` event when an event logger is set) and the events stay queued. A failed `close()` throws the publish error and leaves the context open with its events queued; calling `close()` again retries them, and `Close` is emitted only once a close succeeds. The retained queue is capped (oldest events are dropped with an `Error` log).
 
+The default publisher sends pending goals and exposures in sequence. Each request targets 9 MiB of encoded JSON and 9,000 messages after counting one message per unit per event. A single event can use up to 10 MiB. The SDK splits a request on HTTP 413 and makes at most 32 more attempts in that flush. Two consecutive single-event rejections stop recovery sooner. The next publish tries fresh events before the rejected ones. Successful batches leave the queue immediately, so retrying after a later failure sends only unconfirmed events.
+
 ### Finalizing
 
 The `close()` method publishes any queued events to the A/B Smartly collector, like `Context->publish()`, and closes the context. As with `publish()`, a context whose initial load failed drops its queued events instead of sending them (see [Refreshing the Context](#refreshing-the-context-with-fresh-experiment-data)), so a successful `close()` does not mean every event was delivered. Event-generating operations such as `track()` and `getTreatment()` then throw; attribute and unit setters remain usable as in 1.0.3.
@@ -526,7 +528,7 @@ The data parameter depends on the type of event. Currently, the SDK logs the fol
 | `Error`    | `Context` receives an error                                 | `Throwable` object thrown                                   |
 | `Ready`    | `Context` turns ready                                       | `ContextData` object used to initialize the context         |
 | `Refresh`  | `Context->refresh()` method succeeds                        | `ContextData` used to refresh the context                   |
-| `Publish`  | `Context->publish()` method succeeds                        | `PublishEvent` data sent to the A/B Smartly event collector |
+| `Publish`  | Each batch the collector accepts                            | `PublishEvent` data sent to the A/B Smartly event collector |
 | `Exposure` | An exposure is queued (first `getTreatment()`/`getVariableValue()`) | `Exposure` data enqueued; sent to the collector on publish  |
 | `Goal`     | `Context->track()` method succeeds                          | `GoalAchievement` goal data enqueued for publishing         |
 | `Close`    | `Context->close()` method succeeds the first time           | `null`                                                      |

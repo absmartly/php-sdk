@@ -109,6 +109,11 @@ class Client implements AsyncClientInterface {
 
 	public function publish(PublishEvent $publishEvent): void {
 		$data = $this->encode($publishEvent);
+		$this->httpClient->put($this->url, $this->query, $this->headers, $data);
+	}
+
+	public function publishBatch(PublishEvent $publishEvent): void {
+		$data = $this->encode($publishEvent);
 		$count = count($publishEvent->goals) + count($publishEvent->exposures);
 		if (strlen($data) > ($count === 1 ? PublishTooLarge::MAX_BYTES : PublishTooLarge::TARGET_BYTES)) {
 			throw new PublishTooLarge('Publish event exceeds the collector size limit');

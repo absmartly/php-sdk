@@ -93,6 +93,9 @@ class Context {
 	/** A switchback publish is running: nested publish()/close() calls leave the drain and its completion to it. */
 	private bool $switchbackPublishing = false;
 	private bool $mainBatchPublishing = false;
+	private bool $publishDeferred = false;
+	private array $deferredEvents = [];
+	private ?int $recoveryAttempts = null;
 	private bool $switchbackPublishFailed = false;
 	private array $achievements = [];
 
@@ -1989,14 +1992,24 @@ class Context {
 
 	public function flush(): void {
 		if ($this->mainBatchPublishing && $this->eventHandler instanceof BatchPublisher) {
+			$this->publishDeferred = true;
 			return;
 		}
+		$this->recoveryAttempts = null;
 		if (!$this->hasSwitchbacks) {
 			$this->switchbackPublishFailed = false;
+			$this->publishDeferred = false;
 			$this->flushEvents(false);
+			if (!$this->hasSwitchbacks && !$this->switchbackPublishFailed && $this->publishDeferred) {
+				$this->flushEvents(false);
+			}
+			if (!$this->hasSwitchbacks && !$this->switchbackPublishFailed && $this->closeDeferred) {
+				$this->close();
+				return;
+			}
 			// The send's handler refreshed in the first switchback and asked to close: finish that close here, unless the
 			// send failed, which leaves its batch and the close to the next publish(), as for switchback data.
-			if (!$this->closeDeferred || $this->switchbackPublishFailed) {
+			if (!$this->hasSwitchbacks || !$this->closeDeferred || $this->switchbackPublishFailed) {
 				return;
 			}
 		}
@@ -2067,6 +2080,21 @@ class Context {
 			return;
 		}
 
+		if ($this->eventHandler instanceof BatchPublisher) {
+			$this->mainBatchPublishing = true;
+			try {
+				$this->eventHandler->send($this->publishGroups(), $this->deferredEvents, $this->recoveryAttempts, function (PublishEvent $batch) {
+					$this->removePublished($batch);
+					$this->logPublished($batch);
+				});
+			} catch (Exception $exception) {
+				$this->publishFailed($exception, $rethrow);
+			} finally {
+				$this->mainBatchPublishing = false;
+			}
+			return;
+		}
+
 		if ($this->hasSwitchbacks && !$nested && !$this->publishEarlierSwitchbackUnits($rethrow)) {
 			return;
 		}
@@ -2092,13 +2120,7 @@ class Context {
 
 		$this->mainBatchPublishing = true;
 		try {
-			if ($this->eventHandler instanceof BatchPublisher) {
-				$this->eventHandler->send($event, function (PublishEvent $batch) {
-					$this->removePublished($batch);
-					$this->logPublished($batch);
-				});
-				return;
-			}
+			$snapshot = clone $event;
 			$this->eventHandler->publish($event);
 		}
 		catch (Exception $exception) {
@@ -2109,8 +2131,34 @@ class Context {
 			$this->mainBatchPublishing = false;
 		}
 
-		$this->removePublished($event);
+		$this->removePublished($snapshot);
 		$this->logPublished($event);
+	}
+
+	private function publishGroups(): array {
+		$main = $this->buildPublishEvent();
+		$groups = [];
+		if ($this->hasSwitchbacks) {
+			foreach ($this->exposureAssignments as $index => $assignment) {
+				if (!$this->publishedEarlier($index) || $assignment->switchback->units === $this->units) {
+					continue;
+				}
+				$units = $assignment->switchback->units;
+				$key = serialize($units);
+				if (!isset($groups[$key])) {
+					$groups[$key] = new PublishEvent();
+					$groups[$key]->setUnits($units);
+					$groups[$key]->setAttributes($this->attributes);
+				}
+				$groups[$key]->exposures[] = $main->exposures[$index];
+				unset($main->exposures[$index]);
+			}
+			$main->exposures = array_values($main->exposures);
+		}
+		if ($main->exposures || $main->goals) {
+			$groups[] = $main;
+		}
+		return $groups;
 	}
 
 	private function removePublished(PublishEvent $event): void {
@@ -2213,6 +2261,10 @@ class Context {
 			$this->achievements = array_slice($this->achievements, $droppedGoals);
 		}
 
+		if ($this->deferredEvents) {
+			$remaining = array_map('spl_object_id', array_merge($this->exposures, $this->achievements));
+			$this->deferredEvents = array_intersect_key($this->deferredEvents, array_flip($remaining));
+		}
 		$dropped = $droppedExposures + $droppedGoals;
 		$this->pendingCount -= $dropped;
 
@@ -2285,16 +2337,6 @@ class Context {
 			$outer = $this->inFlightExposures;
 			$this->inFlightExposures += $exposures;
 			try {
-				if ($this->eventHandler instanceof BatchPublisher) {
-					$this->eventHandler->send($event, function (PublishEvent $batch) {
-						foreach ($batch->exposures as $exposure) {
-							unset($this->inFlightExposures[spl_object_id($exposure)]);
-						}
-						$this->removePublished($batch);
-						$this->logPublished($batch);
-					});
-					continue;
-				}
 				$this->eventHandler->publish($event);
 			}
 			catch (Exception $exception) {
@@ -2430,7 +2472,12 @@ class Context {
 			return;
 		}
 
-		if ($this->hasSwitchbacks || $this->eventHandler instanceof BatchPublisher) {
+		if ($this->mainBatchPublishing && $this->eventHandler instanceof BatchPublisher) {
+			$this->closeDeferred = true;
+			return;
+		}
+		$this->recoveryAttempts = null;
+		if ($this->hasSwitchbacks) {
 			if ($this->switchbackPublishing || $this->mainBatchPublishing) {
 				// From a callback: the running publish completes the close once its work is drained.
 				$this->closeDeferred = true;
@@ -2450,6 +2497,12 @@ class Context {
 		try {
 			if ($this->getPendingCount() > 0) {
 				$this->flushEvents(true);
+			}
+			if (!$this->hasSwitchbacks && $this->eventHandler instanceof BatchPublisher && $this->pendingCount) {
+				$this->flushEvents(true);
+				if ($this->pendingCount) {
+					return;
+				}
 			}
 			// The send's handler refreshed in the first switchback: finish through the switchback publisher.
 			if ($this->hasSwitchbacks) {

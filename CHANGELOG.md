@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A queue retained through an outage can now drain in several requests. The default publisher splits oversized batches, logs each successful delivery and retries only unconfirmed events. Custom publishers keep their existing request format.
+- The built-in HTTP clients now set the error code to 413 on a payload size rejection. The default publisher treats a non-2xx response returned by a transport as a failure.
+
 ## 1.3.1
 
 ### Changed
