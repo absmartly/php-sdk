@@ -885,6 +885,35 @@ class PublishBatchesTest extends TestCase {
 		self::assertSame(0, $context->pending());
 	}
 
+	public function testCustomPublisherStillClosesAfterOneSendWhenPublishLoggerTracks(): void {
+		$context = $this->context(function ($type) use (&$context) {
+			if ($type === 'Publish') {
+				$context->track('late');
+			}
+		}, fn($client) => new ContextPublisher($client));
+		$context->track('first');
+		$context->close();
+		self::assertTrue($context->isClosed());
+		self::assertSame([['first']], $this->requests);
+	}
+
+	public function testCustomPublisherDrainsCloseGoalEvenWhenPendingCountStaysTheSame(): void {
+		$context = $this->context(function ($type) use (&$context) {
+			if ($type === 'Publish' && count($this->requests) === 1) {
+				$context->track('late');
+			} elseif ($type === 'Close') {
+				$context->publish();
+				$context->track('audit');
+				$context->close();
+			}
+		}, fn($client) => new ContextPublisher($client));
+		$context->track('first');
+		$context->close();
+		self::assertSame([['first'], ['late'], ['audit']], $this->requests);
+		self::assertSame(0, $context->pending());
+		self::assertTrue($context->isClosed());
+	}
+
 	public function testCloseDuringPublishDrainsOnlyNewWorkAndKeepsFailuresRetryable(): void {
 		$context = $this->context();
 		$this->onSend = function () use ($context) {
@@ -920,6 +949,35 @@ class PublishBatchesTest extends TestCase {
 		self::assertTrue($context->isClosed());
 		$context->close();
 		self::assertSame(['Ready', 'Close'], $logger->events);
+	}
+
+	public function testCloseDuringReadyDefersTheLoggersGoalUntilThePublisherIsInstalled(): void {
+		$http = $this->createMock(HttpClientInterface::class);
+		$response = new Response();
+		$response->status = 200;
+		$response->content = '{}';
+		$http->expects(self::once())->method('put')->willReturn($response);
+		$client = new Client(new ClientConfig('https://example.com', 'key', 'website', 'production'), $http);
+		$logger = new class implements ContextEventLogger {
+			public array $events = [];
+			public function handleEvent(Context $context, ContextEventLoggerEvent $event): void {
+				$this->events[] = $event->getEvent();
+				if ($event->getEvent() === ContextEventLoggerEvent::Ready) {
+					$context->close();
+				} elseif ($event->getEvent() === ContextEventLoggerEvent::Close) {
+					$context->track('audit');
+					$context->close();
+				}
+			}
+		};
+		$config = (new ContextConfig())->setUnits(['user' => '1'])->setEventLogger($logger);
+		$context = (new SDK(new Config($client)))->createContextWithData($config, new ContextData());
+		self::assertFalse($context->isClosed());
+		self::assertSame(1, $context->pending());
+		$context->publish();
+		self::assertTrue($context->isClosed());
+		self::assertSame(0, $context->pending());
+		self::assertSame(['Ready', 'Close', 'Goal', 'Publish'], $logger->events);
 	}
 
 	private function contextClosingFromLogger(int &$closes): Context {

@@ -2544,8 +2544,10 @@ class Context {
 
 		$this->notifyingClose = true;
 		try {
+			$goalsBeforeClose = $this->achievements;
+			$exposuresBeforeClose = $this->exposures;
 			$this->notifyCloseOnce();
-			if ($this->pendingCount) {
+			if ($this->pendingCount && ($this->achievements !== $goalsBeforeClose || $this->exposures !== $exposuresBeforeClose)) {
 				$this->closeDeferred = true;
 				if (!isset($this->eventHandler)) {
 					return;

@@ -457,7 +457,9 @@ Sometimes it is necessary to ensure all events have been published to the A/B Sm
 $context->publish();
 ```
 
-If the collector cannot be reached, `publish()` does not throw: the error is logged (as an `Error` event when an event logger is set) and the events stay queued. A failed `close()` throws the publish error and leaves the context open with its events queued; calling `close()` again retries them, and `Close` is emitted only once a close succeeds. The retained queue is capped (oldest events are dropped with an `Error` log).
+If the collector cannot be reached, `publish()` logs an `Error` event when an event logger is set and keeps the events queued. A failed `close()` throws the publish error and leaves the context open with its events queued. Calling `close()` again retries them. The retained queue is capped (oldest events are dropped with an `Error` log).
+
+If a `Close` callback queues more events in a context without switchbacks, the SDK makes one extra pass to send them. If that pass fails or callbacks keep adding work, the context stays open. A later `publish()` or `close()` can finish the close without repeating the `Close` notification. If the callback runs during `Ready` before the publisher is available, the new events wait for that later call.
 
 The default publisher sends pending goals and exposures in sequence. Each request targets 9 MiB of encoded JSON and 9,000 messages. The SDK estimates the message count conservatively by multiplying the number of events by the number of units. An exposure may apply to fewer units. A single event can use up to 10 MiB and keeps all its units together, even above the message target. For example, a goal with 9,001 units goes in one request. The collector's default limit is 10,000 messages.
 
