@@ -79,6 +79,24 @@ class PublishBatchesTest extends TestCase {
 		self::assertLessThanOrEqual(10 * 1024 * 1024, $this->sizes[2]);
 	}
 
+	public function testKeepsAllUnitsOfASingleGoalAcrossTheFanoutTargetAndCollectorRejection(): void {
+		$context = $this->context();
+		$this->statuses = [200, 200, 413, 200];
+		foreach ([9000, 9001, 10001] as $count) {
+			for ($i = count($context->getUnits()); $i < $count; ++$i) {
+				$context->setUnit("unit$i", (string) $i);
+			}
+			$context->track("goal$count");
+			$context->publish();
+			self::assertSame(array_keys($context->getUnits()), end($this->unitTypes));
+			self::assertSame($count > 10000 ? 1 : 0, $context->pending());
+		}
+		$context->publish();
+		self::assertSame([['goal9000'], ['goal9001'], ['goal10001'], ['goal10001']], $this->requests);
+		self::assertSame($this->unitTypes[2], $this->unitTypes[3]);
+		self::assertSame(0, $context->pending());
+	}
+
 	public function testAcceptsExactByteLimits(): void {
 		$context = $this->context();
 		foreach ([2 => 9, 1 => 10] as $count => $mib) {
@@ -262,6 +280,96 @@ class PublishBatchesTest extends TestCase {
 		$context->publish();
 		self::assertSame([['c', 'd', 'e'], ['c', 'd'], ['c'], ['d']], array_slice($this->requests, 3));
 		self::assertSame(4, $context->pending());
+	}
+
+	public function testEarlyPublishLoggerAddsTheMissingUnitWithoutChangingServedSwitchbacks(): void {
+		$device = self::switchback(2, null, 2, 'device');
+		$device->switchbackClusters = self::clusters('device_id', 'device_key');
+		$served = self::switchback(2, null, 3, 'served');
+		$served->switchbackClusters = self::clusters('device_id', 'device_key', self::$UNIT_TYPE, self::$CLUSTER_PATH);
+		$logged = [];
+		$context = $this->context(function ($type, $event) use (&$context, &$logged) {
+			if ($type === 'Publish') {
+				$logged[] = array_column($event->jsonSerialize()->units, 'type');
+				if (count($logged) === 1) {
+					$context->setUnit('device_id', 'd1');
+				}
+			}
+		}, null, self::dataOf(self::switchback(), $device, $served));
+		$context->setAttributeValues([self::$CLUSTER_PATH => self::$CLUSTER_KEY, 'device_key' => 'Porto']);
+		$context->getTreatment('exp_sb');
+		$context->setUnit('user_id', 'u1');
+		$context->getTreatment('served');
+		$context->setOverride('device', 1);
+		$context->getTreatment('device');
+		$context->track('goal');
+		$context->publish();
+		self::assertSame([['exp_sb'], ['served'], ['device', 'goal']], $this->requests);
+		self::assertSame([['store_id'], ['store_id', 'user_id'], ['store_id', 'user_id', 'device_id']], $this->unitTypes);
+		self::assertSame($this->unitTypes, $logged);
+		self::assertSame(0, $context->pending());
+	}
+
+	public function testRefreshesUnitsAndFanoutBetweenBatchesAndRetainsOnlyUnconfirmedGoals(): void {
+		$context = $this->context(function ($type) use (&$context) {
+			if ($type === 'Publish' && count($this->requests) === 1) {
+				$context->setUnit('device_id', 'd1');
+			}
+		});
+		for ($i = 0; $i < 7501; ++$i) {
+			$context->track((string) $i);
+		}
+		$this->statuses = [200, 401];
+		$context->publish();
+		self::assertSame(3001, $context->pending());
+		$context->publish();
+		self::assertSame([4500, 3000, 3000, 1], array_map('count', $this->requests));
+		self::assertSame([2, 3, 3, 3], array_map('count', $this->unitTypes));
+		self::assertSame($this->requests[1], $this->requests[2]);
+		self::assertSame(['7500'], $this->requests[3]);
+		self::assertSame(0, $context->pending());
+	}
+
+	public function testRemeasuresTheWireWhenSerializingAGoalAddsAUnit(): void {
+		$context = $this->context();
+		$context->track('first', (object) ['value' => '']);
+		$context->track('next');
+		$context->publish();
+		$payload = new class implements \JsonSerializable {
+			public Context $context;
+			public int $size;
+			public int $calls = 0;
+			public function jsonSerialize(): array {
+				++$this->calls;
+				$this->context->setUnit('device_id', 'd1');
+				return ['value' => str_repeat('x', $this->size)];
+			}
+		};
+		$payload->context = $context;
+		$payload->size = 9 * 1024 * 1024 - $this->sizes[0];
+		$context->track('first', $payload);
+		$context->track('next');
+		$context->publish();
+		self::assertSame([['first', 'next'], ['first'], ['next']], $this->requests);
+		self::assertSame([['user', 'session', 'device_id'], ['user', 'session', 'device_id']], array_slice($this->unitTypes, 1));
+		self::assertSame(1, $payload->calls);
+		self::assertSame(0, $context->pending());
+	}
+
+	public function testDeferredMainRequestUsesUnitsAddedByTheFreshPublishCallback(): void {
+		$context = $this->context(function ($type) use (&$context) {
+			if ($type === 'Publish' && count($this->requests) === 2) {
+				$context->setUnit('device_id', 'd1');
+			}
+		});
+		$this->statuses = [413, 200, 200];
+		$context->track('deferred');
+		$context->publish();
+		$context->track('fresh');
+		$context->publish();
+		self::assertSame([['deferred'], ['fresh'], ['deferred']], $this->requests);
+		self::assertSame([['user', 'session'], ['user', 'session'], ['user', 'session', 'device_id']], $this->unitTypes);
+		self::assertSame(0, $context->pending());
 	}
 
 	public function testSwitchbackRetryKeepsItsEarlierUnitsWhileFreshGoalsAdvance(): void {

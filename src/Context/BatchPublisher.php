@@ -9,6 +9,8 @@ use ABSmartly\SDK\PublishEvent;
 use React\Http\Message\ResponseException;
 
 final class BatchPublisher extends ContextPublisher {
+	private const TARGET_MESSAGES = 9000;
+
 	private Client $client;
 
 	public function __construct(Client $client) {
@@ -54,13 +56,14 @@ final class BatchPublisher extends ContextPublisher {
 		}
 	}
 
-	public function send(array $events, array &$deferred, ?int &$attempts, callable $accepted, bool &$retryFirst): void {
+	public function send(array $events, array &$deferred, ?int &$attempts, callable $accepted, bool &$retryFirst,
+		?callable $currentUnits = null, array $pinned = []): void {
 		$remoteFailure = null;
 		$failure = null;
 		$rejected = 0;
 		$round = $deferred ? max($deferred) + 1 : 1;
 		foreach ($this->ordered($events, $deferred, $retryFirst) as $event) {
-			$batches = $this->batches($event);
+			$batches = $this->batches($event, $currentUnits, $pinned);
 			while ($entry = $batches->current()) {
 				[$batch, $wire] = $entry;
 				if ($attempts !== null && $attempts++ >= 32) {
@@ -109,18 +112,40 @@ final class BatchPublisher extends ContextPublisher {
 		}
 	}
 
-	private function batches(PublishEvent $event): \Generator {
-		$metadata = clone $event;
-		$metadata->goals = $metadata->exposures = [];
-		$envelope = $metadata->jsonSerialize();
-		unset($envelope->publishedAt);
-		$prefix = substr(json_encode($envelope, JSON_THROW_ON_ERROR), 0, -1) . ',"publishedAt":';
-		$limit = max(1, intdiv(9000, max(1, count($envelope->units ?? []))));
-		$batchLimit = $limit;
+	private function batches(PublishEvent $event, ?callable $currentUnits, array $pinned): \Generator {
+		$snapshot = clone $event;
+		$snapshot->goals = $snapshot->exposures = [];
+		$envelope = $snapshot->jsonSerialize();
+		$originalUnits = $envelope->units ?? [];
+		$originalCount = count($originalUnits);
+		unset($envelope->publishedAt, $envelope->units);
+		$header = substr(json_encode($envelope, JSON_THROW_ON_ERROR), 0, -1);
+		$lastCount = null;
+		$batchLimit = self::TARGET_MESSAGES;
 		$exposures = count($event->exposures);
 		$total = $exposures + count($event->goals);
+		$isPinned = static fn($i) => $i < $exposures && isset($pinned[spl_object_id($event->exposures[$i])]);
 		$encoded = [];
 		for ($start = 0; $start < $total; $start = $end) {
+			$units = $currentUnits ? $currentUnits() : [];
+			$changed = count($units) > $originalCount;
+			$useSnapshot = $changed && $isPinned($start);
+			$count = $changed && !$useSnapshot ? count($units) : $originalCount;
+			if ($count !== $lastCount) {
+				$metadata = clone $snapshot;
+				$wireUnits = $originalUnits;
+				if ($count > $originalCount) {
+					$metadata->setUnits(array_slice($units, $originalCount, null, true));
+					$wireUnits = $metadata->jsonSerialize()->units;
+				}
+				$prefix = $header;
+				if ($count) {
+					$prefix .= ',"units":' . json_encode($wireUnits, JSON_THROW_ON_ERROR);
+				}
+				$prefix .= ',"publishedAt":';
+				$limit = max(1, intdiv(self::TARGET_MESSAGES, max(1, $count)));
+				$lastCount = $count;
+			}
 			$metadata->publishedAt = Context::getTime();
 			$json = $prefix . $metadata->publishedAt;
 			$bytes = strlen($json) + 1;
@@ -128,7 +153,11 @@ final class BatchPublisher extends ContextPublisher {
 				throw new HttpClientError('Publish metadata exceeds the collector size limit');
 			}
 			$end = $start;
-			while ($end < $total && $end - $start < $batchLimit) {
+			$stop = min($total, $start + min($limit, $batchLimit));
+			while ($end < $stop) {
+				if ($changed && $isPinned($end) !== $useSnapshot) {
+					break;
+				}
 				$isExposure = $end < $exposures;
 				$item = $isExposure ? $event->exposures[$end] : $event->goals[$end - $exposures];
 				$separator = $end === $start || $end === $exposures ? ($isExposure ? ',"exposures":[]' : ',"goals":[]') : ',';
@@ -139,6 +168,10 @@ final class BatchPublisher extends ContextPublisher {
 				}
 				$bytes = $next;
 				++$end;
+			}
+			if ($currentUnits && count($currentUnits()) !== count($units)) {
+				$end = $start;
+				continue;
 			}
 			$batch = clone $metadata;
 			$batch->exposures = array_slice($event->exposures, $start, $end - $start);

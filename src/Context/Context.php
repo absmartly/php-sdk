@@ -2088,10 +2088,11 @@ class Context {
 		if ($this->eventHandler instanceof BatchPublisher) {
 			$this->mainBatchPublishing = true;
 			try {
-				$this->eventHandler->send($this->publishGroups(), $this->deferredEvents, $this->recoveryAttempts, function (PublishEvent $batch) {
+				[$groups, $pinned] = $this->publishGroups();
+				$this->eventHandler->send($groups, $this->deferredEvents, $this->recoveryAttempts, function (PublishEvent $batch) {
 					$this->removePublished($batch);
 					$this->logPublished($batch);
-				}, $this->retryFirst);
+				}, $this->retryFirst, fn() => $this->units, $pinned);
 			} catch (Exception $exception) {
 				$this->publishFailed($exception, $rethrow);
 			} finally {
@@ -2143,12 +2144,17 @@ class Context {
 	private function publishGroups(): array {
 		$main = $this->buildPublishEvent();
 		$groups = [];
+		$pinned = [];
 		if ($this->hasSwitchbacks) {
 			foreach ($this->exposureAssignments as $index => $assignment) {
-				if (!$this->publishedEarlier($index) || $assignment->switchback->units === $this->units) {
+				if (!$this->publishedEarlier($index)) {
 					continue;
 				}
+				$pinned[spl_object_id($main->exposures[$index])] = true;
 				$units = $assignment->switchback->units;
+				if ($units === $this->units) {
+					continue;
+				}
 				$key = serialize($units);
 				if (!isset($groups[$key])) {
 					$groups[$key] = new PublishEvent();
@@ -2163,7 +2169,7 @@ class Context {
 		if ($main->exposures || $main->goals) {
 			$groups[] = $main;
 		}
-		return $groups;
+		return [$groups, $pinned];
 	}
 
 	private function removePublished(PublishEvent $event): void {
