@@ -170,12 +170,13 @@ class PublishBatchesTest extends TestCase {
 		};
 		$context->track('bad1');
 		$context->track('bad2');
+		$context->track('initial');
 		$context->publish();
 		for ($i = 0; $i < 100; ++$i) {
 			$context->track((string) $i);
 			$context->publish();
 		}
-		self::assertSame(102, $context->pending());
+		self::assertSame(103, $context->pending());
 		$down = false;
 		for ($i = 0; $i < 3; ++$i) {
 			$context->publish();
