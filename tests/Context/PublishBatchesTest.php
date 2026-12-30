@@ -34,7 +34,7 @@ class PublishBatchesTest extends TestCase {
 			$this->unitTypes[] = array_column($data['units'], 'type');
 			$this->requests[] = array_column(array_merge($data['exposures'] ?? [], $data['goals'] ?? []), 'name');
 			if ($this->onSend) {
-				($this->onSend)();
+				($this->onSend)($data);
 			}
 			$response = new Response();
 			$response->status = array_shift($this->statuses) ?? 200;
@@ -211,6 +211,75 @@ class PublishBatchesTest extends TestCase {
 		self::assertSame(2, $context->pending());
 	}
 
+	public function testSendsTheSameSerializedPropertyWhenSplitting(): void {
+		$context = $this->context();
+		$payload = new class implements \JsonSerializable {
+			public int $calls = 0;
+			public function jsonSerialize(): array {
+				return ++$this->calls === 1 ? ['created', 'verified'] : [];
+			}
+		};
+		$properties = [];
+		$this->onSend = function ($data) use (&$properties) {
+			foreach ($data['goals'] as $goal) {
+				if ($goal['name'] === 'first') {
+					$properties[] = $goal['properties'];
+				}
+			}
+		};
+		$this->statuses = [413, 200, 200];
+		$context->track('first', $payload);
+		$context->track('second');
+		$context->publish();
+		self::assertSame([['created', 'verified'], ['created', 'verified']], $properties);
+		self::assertSame(1, $payload->calls);
+		self::assertSame(0, $context->pending());
+	}
+
+	public function testRetriesRecoveredGoalDespiteTwoRejectedExposures(): void {
+		$context = $this->context();
+		$this->statuses = [413, 413, 413, 413];
+		$context->track('goal');
+		$context->publish();
+		$context->getTreatment('bad1');
+		$context->getTreatment('bad2');
+		$context->publish();
+		self::assertSame(3, $context->pending());
+		$this->onSend = function ($data) {
+			$this->statuses[] = isset($data['exposures']) ? 413 : 200;
+		};
+		$context->publish();
+		self::assertSame(2, $context->pending());
+		self::assertSame(['goal'], $this->requests[4]);
+	}
+
+	public function testRotatesPreviouslyRejectedGoalsAfterPartialRecovery(): void {
+		$context = $this->context();
+		$limit = 0;
+		$accepted = [];
+		$this->onSend = function () use (&$limit, &$accepted) {
+			$ok = end($this->sizes) <= $limit;
+			$this->statuses[] = $ok ? 200 : 413;
+			if ($ok) {
+				$accepted = array_merge($accepted, end($this->requests));
+			}
+		};
+		foreach (['large1', 'large2', 'small1', 'small2', 'small3'] as $name) {
+			$context->track($name, (object) ['payload' => str_repeat('x', strpos($name, 'large') === 0 ? 3000 : 500)]);
+		}
+		for ($i = 0; $i < 4; ++$i) {
+			$context->publish();
+		}
+		self::assertSame(5, $context->pending());
+		$limit = 2000;
+		for ($i = 0; $i < 4; ++$i) {
+			$context->publish();
+		}
+		sort($accepted);
+		self::assertSame(['small1', 'small2', 'small3'], $accepted);
+		self::assertSame(2, $context->pending());
+	}
+
 	public function testGrowsBatchesAfterSplittingTwoLargeGoals(): void {
 		$context = $this->context();
 		$this->onSend = function () {
@@ -292,6 +361,53 @@ class PublishBatchesTest extends TestCase {
 		$context->publish();
 		self::assertSame([['one', 'two']], $this->requests);
 		self::assertSame(0, $context->pending());
+	}
+
+	public function testCloseDuringPublishDrainsOnlyNewWorkAndKeepsFailuresRetryable(): void {
+		$context = $this->context();
+		$this->onSend = function () use ($context) {
+			$this->onSend = null;
+			$context->track('late');
+			$context->close();
+		};
+		$this->statuses = [200, 401];
+		$context->track('first');
+		$context->publish();
+		self::assertFalse($context->isClosed());
+		self::assertSame(1, $context->pending());
+		$context->publish();
+		self::assertSame([['first'], ['late'], ['late']], $this->requests);
+		self::assertTrue($context->isClosed());
+	}
+
+	public function testDeferredCloseLoggerCannotThrowThroughPublish(): void {
+		$context = $this->context(function ($type) use (&$context) {
+			if ($type === 'Publish') {
+				$context->close();
+			}
+			if ($type === 'Close') {
+				throw new \RuntimeException('logger failed');
+			}
+		});
+		$context->track('first');
+		$context->publish();
+		self::assertFalse($context->isClosed());
+		self::assertSame(0, $context->pending());
+		$this->expectException(\RuntimeException::class);
+		$context->close();
+	}
+
+	public function testCloseDrainsAGoalAddedByTheLogger(): void {
+		$context = $this->context(function ($type) use (&$context) {
+			if ($type === 'Publish' && count($this->requests) === 1) {
+				$context->track('audit');
+			}
+		});
+		$context->track('first');
+		$context->close();
+		self::assertSame([['first'], ['audit']], $this->requests);
+		self::assertSame(0, $context->pending());
+		self::assertTrue($context->isClosed());
 	}
 
 	public function testLoggerMayPublishAndReadOnClose(): void {

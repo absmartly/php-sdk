@@ -93,7 +93,7 @@ class Context {
 	/** A switchback publish is running: nested publish()/close() calls leave the drain and its completion to it. */
 	private bool $switchbackPublishing = false;
 	private bool $mainBatchPublishing = false;
-	private bool $publishDeferred = false;
+	private bool $publishDeferred;
 	private array $deferredEvents = [];
 	private ?int $recoveryAttempts = null;
 	private bool $switchbackPublishFailed = false;
@@ -2000,12 +2000,16 @@ class Context {
 			$this->switchbackPublishFailed = false;
 			$this->publishDeferred = false;
 			$this->flushEvents(false);
-			if (!$this->hasSwitchbacks && !$this->switchbackPublishFailed && $this->publishDeferred) {
+			if (!$this->hasSwitchbacks && !$this->switchbackPublishFailed && ($this->publishDeferred || $this->closeDeferred)) {
 				$this->flushEvents(false);
-			}
-			if (!$this->hasSwitchbacks && !$this->switchbackPublishFailed && $this->closeDeferred) {
-				$this->close();
-				return;
+				if (!$this->hasSwitchbacks && $this->closeDeferred && !$this->pendingCount && !$this->switchbackPublishFailed) {
+					try {
+						$this->close();
+					} catch (Throwable $exception) {
+						return;
+					}
+					return;
+				}
 			}
 			// The send's handler refreshed in the first switchback and asked to close: finish that close here, unless the
 			// send failed, which leaves its batch and the close to the next publish(), as for switchback data.

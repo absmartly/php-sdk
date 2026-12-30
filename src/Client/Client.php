@@ -4,7 +4,6 @@ namespace ABSmartly\SDK\Client;
 
 use ABSmartly\SDK\Context\ContextData;
 use ABSmartly\SDK\Exception\HttpClientError;
-use ABSmartly\SDK\Exception\PublishTooLarge;
 use ABSmartly\SDK\Http\HttpClientInterface;
 use ABSmartly\SDK\Http\AsyncHttpClientInterface;
 use ABSmartly\SDK\Http\HTTPClient;
@@ -112,12 +111,7 @@ class Client implements AsyncClientInterface {
 		$this->httpClient->put($this->url, $this->query, $this->headers, $data);
 	}
 
-	public function publishBatch(PublishEvent $publishEvent): void {
-		$data = $this->encode($publishEvent);
-		$count = count($publishEvent->goals) + count($publishEvent->exposures);
-		if (strlen($data) > ($count === 1 ? PublishTooLarge::MAX_BYTES : PublishTooLarge::TARGET_BYTES)) {
-			throw new PublishTooLarge('Publish event exceeds the collector size limit');
-		}
+	public function publishBatch(string $data): void {
 		$response = $this->httpClient->put($this->url, $this->query, $this->headers, $data);
 		if (isset($response->status) && ($response->status < 200 || $response->status >= 300)) {
 			throw new HttpClientError('HTTP Client returned an HTTP error ' . $response->status, $response->status);
