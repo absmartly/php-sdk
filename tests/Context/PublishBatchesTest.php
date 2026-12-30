@@ -178,6 +178,37 @@ class PublishBatchesTest extends TestCase {
 		self::assertSame(1, $payload->calls);
 	}
 
+	public function testOriginalGoalCanBeSentAfterItsMetadataShrinks(): void {
+		$context = $this->context();
+		$attribute = (object) ['value' => str_repeat('a', 2 * 1024 * 1024)];
+		$context->setAttributeValue('metadata', $attribute);
+		$payload = new class implements \JsonSerializable {
+			public int $calls = 0;
+			public function jsonSerialize(): array {
+				return ++$this->calls === 1 ? ['value' => str_repeat('g', 9 * 1024 * 1024)] : [];
+			}
+		};
+		$context->track('large', $payload);
+		$context->track('small');
+		$context->publish();
+		self::assertSame([['small']], $this->requests);
+		self::assertSame(1, $context->pending());
+		$attribute->value = 'short';
+		$original = [];
+		$this->onSend = static function ($data) use (&$original) {
+			$original[] = ($data['goals'][0]['properties']['value'] ?? null) === str_repeat('g', 9 * 1024 * 1024);
+		};
+		$this->statuses = [401, 200];
+		$context->publish();
+		self::assertSame(1, $context->pending());
+		$context->close();
+		self::assertSame([['small'], ['large'], ['large']], $this->requests);
+		self::assertSame(1, $payload->calls);
+		self::assertSame([true, true], $original);
+		self::assertSame(0, $context->pending());
+		self::assertTrue($context->isClosed());
+	}
+
 	public function testOversizedLookaheadRetainsNoPayloadAndIsClearedOnEviction(): void {
 		$context = $this->context();
 		$context->maxRetainedEvents = 1;
@@ -889,6 +920,72 @@ class PublishBatchesTest extends TestCase {
 		self::assertTrue($context->isClosed());
 		$context->close();
 		self::assertSame(['Ready', 'Close'], $logger->events);
+	}
+
+	private function contextClosingFromLogger(int &$closes): Context {
+		$context = $this->context(function ($type) use (&$context, &$closes) {
+			if ($type === 'Close' && ++$closes === 1) {
+				$context->track('audit');
+				$context->close();
+			}
+		});
+		return $context;
+	}
+
+	public function testNestedCloseDrainsTheCloseLoggersGoalOnce(): void {
+		$closes = 0;
+		$context = $this->contextClosingFromLogger($closes);
+		$context->track('first');
+		$context->close();
+		self::assertSame([['first'], ['audit']], $this->requests);
+		self::assertSame(1, $closes);
+		self::assertSame(0, $context->pending());
+		self::assertTrue($context->isClosed());
+	}
+
+	public function testFailedNestedCloseRetriesOnlyTheGoalWithoutRepeatingClose(): void {
+		$closes = 0;
+		$context = $this->contextClosingFromLogger($closes);
+		$this->statuses = [200, 401, 200];
+		$context->track('first');
+		try {
+			$context->close();
+			self::fail('Expected the audit publish to fail');
+		} catch (HttpClientError $error) {
+			self::assertFalse($context->isClosed());
+			self::assertSame(1, $context->pending());
+		}
+		$context->close();
+		self::assertSame([['first'], ['audit'], ['audit']], $this->requests);
+		self::assertSame(1, $closes);
+		self::assertSame(0, $context->pending());
+		self::assertTrue($context->isClosed());
+	}
+
+	public function testCloseLoggerDrainStopsIfPublishKeepsAddingWork(): void {
+		$closes = 0;
+		$context = $this->context(function ($type) use (&$context, &$closes) {
+			if ($type === 'Close') {
+				++$closes;
+				$context->track('audit');
+				$context->close();
+			} elseif ($type === 'Publish' && count($this->requests) < 5) {
+				$context->track('late');
+				$context->close();
+			}
+		});
+		$context->close();
+		self::assertFalse($context->isClosed());
+		self::assertSame([['audit']], $this->requests);
+		self::assertSame(1, $context->pending());
+		$context->publish();
+		self::assertSame(1, $closes);
+		self::assertFalse($context->isClosed());
+		self::assertSame(1, $context->pending());
+		$context->publish();
+		self::assertSame(1, $closes);
+		self::assertTrue($context->isClosed());
+		self::assertSame(0, $context->pending());
 	}
 
 	public function testDeferredCloseIsConsumedBeforeTheCloseLoggerPublishes(): void {

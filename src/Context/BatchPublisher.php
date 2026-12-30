@@ -108,7 +108,8 @@ final class BatchPublisher extends ContextPublisher {
 				$reset = $rejected > 0;
 				$rejected = 0;
 				foreach (array_merge($batch->exposures, $batch->goals) as $item) {
-					unset($deferred[spl_object_id($item)]);
+					$id = spl_object_id($item);
+					unset($deferred[$id], $preparedGoals[$id]);
 				}
 				if (!$deferred) {
 					$retryFirst = false;
@@ -186,6 +187,9 @@ final class BatchPublisher extends ContextPublisher {
 				}
 				$bytes = $next;
 				++$end;
+				if ($bytes > PublishTooLarge::MAX_BYTES) {
+					break;
+				}
 			}
 			if (count($currentUnits()) !== count($units)) {
 				$end = $start;
@@ -205,14 +209,8 @@ final class BatchPublisher extends ContextPublisher {
 				}
 				$wire .= '}';
 			}
-			foreach ($batch->goals as $goal) {
-				if ($wire === null) {
-					$preparedGoals[spl_object_id($goal)] = self::OVERSIZED_GOAL;
-				} else {
-					unset($preparedGoals[spl_object_id($goal)]);
-				}
-			}
-			for ($i = max($end, $exposures); isset($encoded[$i]); ++$i) {
+			$unsent = $wire === null ? $start : $end;
+			for ($i = max($unsent, $exposures); isset($encoded[$i]); ++$i) {
 				$preparedGoals[spl_object_id($event->goals[$i - $exposures])] = $encoded[$i];
 			}
 			$action = yield [$batch, $wire];

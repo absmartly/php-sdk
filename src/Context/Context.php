@@ -91,6 +91,7 @@ class Context {
 	/** A close() requested from a callback during a switchback publish, completed by that publish (or a later one). */
 	private bool $closeDeferred = false;
 	private bool $notifyingClose = false;
+	private bool $closeNotified = false;
 	/** A switchback publish is running: nested publish()/close() calls leave the drain and its completion to it. */
 	private bool $switchbackPublishing = false;
 	private bool $mainBatchPublishing = false;
@@ -2054,7 +2055,7 @@ class Context {
 				// Seal before notifying Close: callbacks cannot accept work that would have no publisher.
 				$this->closed = true;
 				try {
-					$this->logEvent(ContextEventLoggerEvent::Close, null);
+					$this->notifyCloseOnce();
 				}
 				catch (Throwable $exception) {
 					$this->closed = false;
@@ -2543,11 +2544,28 @@ class Context {
 
 		$this->notifyingClose = true;
 		try {
-			$this->logEvent(ContextEventLoggerEvent::Close, null);
+			$this->notifyCloseOnce();
+			if ($this->pendingCount) {
+				$this->closeDeferred = true;
+				if (!isset($this->eventHandler)) {
+					return;
+				}
+				$this->flushEvents(true);
+				if ($this->pendingCount) {
+					return;
+				}
+			}
 			$this->closeDeferred = false;
 			$this->closed = true;
 		} finally {
 			$this->notifyingClose = false;
+		}
+	}
+
+	private function notifyCloseOnce(): void {
+		if (!$this->closeNotified) {
+			$this->logEvent(ContextEventLoggerEvent::Close, null);
+			$this->closeNotified = true;
 		}
 	}
 
